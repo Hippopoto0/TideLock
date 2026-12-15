@@ -12,6 +12,8 @@ fork edits), an updated confirmation surface.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 
 from pydantic import BaseModel
 
@@ -107,6 +109,50 @@ def fake_model(messages, tool_schemas):
     return _wire(_plan_messages(confirmed="USER ACTION" in joined))
 
 
+def cli_model(messages, tool_schemas):
+    """Real model calls via the OpenCode CLI (Muse Ember 1.1 Free, Go tier).
+
+    Free models refuse direct Zen API calls from external clients
+    (FreeUsageLimitError), but work inside OpenCode itself — so this
+    adapter shells out to `opencode run`. Enabled with
+    TIDLOCK_DEMO_MODEL=opencode; falls back to the scripted fake model
+    on any CLI failure so the demo never hard-depends on the binary.
+    """
+    transcript = "\n\n".join(f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in messages)
+    instruction = (
+        "Respond following the system instructions exactly. If you need the "
+        'search tool, respond with ONLY JSON: {"tool_calls": [{"name": "search", '
+        '"args": {"q": "..."}}]}. Otherwise respond with ONLY the A2UI blocks.'
+    )
+    prompt = f"{transcript}\n\n{instruction}"
+    try:
+        proc = subprocess.run(
+            ["opencode", "run", "--model", "opencode-go/muse-ember-1.1-free", prompt],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+    except Exception as exc:
+        print(f"    cli_model: opencode CLI failed ({exc}); falling back to scripted model")
+        return fake_model(messages, tool_schemas)
+    text = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not text:
+        print("    cli_model: opencode returned no usable output; falling back to scripted model")
+        return fake_model(messages, tool_schemas)
+    if "<a2ui-json>" in text:
+        return text[text.index("<a2ui-json>") :]
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if isinstance(parsed, dict) and parsed.get("tool_calls"):
+        return parsed
+    return text
+
+
+_model = cli_model if os.environ.get("TIDLOCK_DEMO_MODEL") == "opencode" else fake_model
+
+
 @step(writes=[State.prompt_text])
 def ingest(s: State):
     if not s.prompt_text:
@@ -114,7 +160,7 @@ def ingest(s: State):
 
 
 @a2ui_agent(
-    model=fake_model,
+    model=_model,
     plugin=_plugin,
     tools=[search],
     into=State.ui_messages,
