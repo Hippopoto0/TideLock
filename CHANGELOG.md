@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 The developer-experience release: pipelines need less ceremony to write,
 runs are addressable as `last`/`last-failed`, failures offer recovery
 instead of a traceback, and runs can be forked, edited, diffed, and
