@@ -87,6 +87,7 @@ class State(PipelineState):
     pdf_path: str = ""
     page_lines: list[Any] = []
     page_count: int = 0
+    locations: dict[str, Any] = {}
     statements: dict[str, dict[str, dict[str, int]]] = {}
     results: list[dict[str, Any]] = []
     report: list[str] = []
@@ -119,14 +120,17 @@ def _amounts_from_text(text: str) -> list[int]:
 
 
 def _group_boxes(boxes: list[tuple[float, float, str]], tol: float) -> list[list[list[Any]]]:
-    """Group (x_fraction, y_center, text) boxes into lines by y proximity."""
+    """Group (x_fraction, y_fraction, text) boxes into lines by y proximity.
+
+    Output lines are [x_fraction, text, y_fraction] boxes.
+    """
     grouped: list[list[Any]] = []
-    for xfrac, yc, text in sorted(boxes, key=lambda b: b[1]):
-        if grouped and abs(yc - grouped[-1][0]) < tol:
-            grouped[-1][1].append([xfrac, text])
+    for xfrac, yfrac, text in sorted(boxes, key=lambda b: b[1]):
+        if grouped and abs(yfrac - grouped[-1][0]) < tol:
+            grouped[-1][1].append([xfrac, text, yfrac])
         else:
-            grouped.append([yc, [[xfrac, text]]])
-    return [sorted(line_boxes, key=lambda b: b[0]) for _yc, line_boxes in grouped]
+            grouped.append([yfrac, [[xfrac, text, yfrac]]])
+    return [sorted(line_boxes, key=lambda b: b[0]) for _yf, line_boxes in grouped]
 
 
 def _ocr_page_lines(page: Any, dpi: int = 250) -> list[list[list[Any]]]:
@@ -165,8 +169,10 @@ def _ocr_page_lines(page: Any, dpi: int = 250) -> list[list[list[Any]]]:
     for box, text, _prob in result or []:
         xs = [pt[0] for pt in box]
         ys = [pt[1] for pt in box]
-        boxes.append(((min(xs) + max(xs)) / 2 / pix.width, (min(ys) + max(ys)) / 2, text))
-    return _group_boxes(boxes, tol=14)
+        boxes.append(
+            ((min(xs) + max(xs)) / 2 / pix.width, (min(ys) + max(ys)) / 2 / pix.height, text)
+        )
+    return _group_boxes(boxes, tol=0.007)
 
 
 def pdf_page_lines(path: str) -> list[list[list[list[Any]]]]:
@@ -186,17 +192,20 @@ def pdf_page_lines(path: str) -> list[list[list[list[Any]]]]:
         words = page.get_text("words")
         if sum(len(w[4]) for w in words) >= 40:
             width = page.rect.width or 1.0
+            height = page.rect.height or 1.0
             boxes = [
-                ((x0 + x1) / 2 / width, (y0 + y1) / 2, word)
+                ((x0 + x1) / 2 / width, (y0 + y1) / 2 / height, word)
                 for x0, y0, x1, y1, word, *_rest in words
             ]
-            pages.append(_group_boxes(boxes, tol=5.0))
+            pages.append(_group_boxes(boxes, tol=0.007))
         else:
             pages.append(_ocr_page_lines(page))
     return pages
 
 
-def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str, int]]]:
+def _extract_with_locations(
+    page_lines: list[Any],
+) -> tuple[dict[str, dict[str, dict[str, int]]], dict[str, Any]]:
     """Reconstruct statements from word-box lines (PDF text or OCR).
 
     Amount boxes (right-hand side of the page) map in order to
@@ -213,10 +222,11 @@ def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str
         "NOTESTOTHEFINANCIALSTATEMENTS": None,
     }
     statements: dict[str, dict[str, dict[str, int]]] = {}
+    locations: dict[str, Any] = {}
     current: str | None = None
-    for page in page_lines:
+    for page_no, page in enumerate(page_lines):
         for line in page:
-            joined = " ".join(str(text) for _x, text in line)
+            joined = " ".join(str(box[1]) for box in line)
             canon = _canon(joined)
             # Headings are short lines; prose mentioning e.g. "balance
             # sheet" must not flip the section.
@@ -232,8 +242,8 @@ def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str
                 continue
             label_parts: list[str] = []
             amounts: list[int] = []
-            for xfrac, text in line:
-                text = str(text)
+            for box in line:
+                xfrac, text = box[0], str(box[1])
                 found = _amounts_from_text(text)
                 if found and float(xfrac) >= 0.45:
                     amounts.extend(found)
@@ -253,6 +263,19 @@ def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str
             if len(amounts) > 1:
                 entry["fy2024"] = amounts[1]
             statements.setdefault(current, {})[label] = entry
+            key = f"{current}|{label}"
+            if key not in locations:
+                locations[key] = {
+                    "page": page_no,
+                    "y": float(line[0][2]) if len(line[0]) > 2 else 0.0,
+                    "x_end": max((float(b[0]) for b in line), default=0.85),
+                }
+    return statements, locations
+
+
+def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str, int]]]:
+    """Statements only (see `_extract_with_locations` for positions)."""
+    statements, _locations = _extract_with_locations(page_lines)
     return statements
 
 
@@ -268,7 +291,7 @@ def extract_pdf_lines(s: State) -> None:
     s.page_count = len(s.page_lines)
 
 
-@step(writes=[State.statements])
+@step(writes=[State.statements, State.locations])
 def parse_statements(s: State) -> None:
     """Parse the raw CSV into {statement: {line: {fy2025, fy2024}}}.
 
@@ -276,7 +299,7 @@ def parse_statements(s: State) -> None:
     or `s.page_lines` from a PDF (extracted via extract_pdf_lines).
     """
     if s.page_lines:
-        s.statements = statements_from_lines(s.page_lines)
+        s.statements, s.locations = _extract_with_locations(s.page_lines)
         return
     parsed: dict[str, dict[str, dict[str, int]]] = {}
     for row in csv.DictReader(io.StringIO(s.raw)):
@@ -430,6 +453,15 @@ RULES: list[dict[str, Any]] = [
         ],
     },
     {
+        "name": "ch_total_assets",
+        "statement": "balance",
+        "target": "Total assets",
+        "terms": [
+            ("balance", "Current assets", "fy2025", 1),
+            ("balance", "Fixed assets", "fy2025", 1),
+        ],
+    },
+    {
         "name": "ch_fixed_assets",
         "statement": "balance",
         "target": "Fixed assets",
@@ -502,10 +534,21 @@ def verify_arithmetic(s: State) -> None:
                 "expected": expected,
                 "diff": reported - expected,
                 "ok": reported == expected,
+                "kind": "horizontal" if rule["name"] in HORIZONTAL_RULES else "vertical",
             }
         )
     s.results = results
 
+
+# Horizontal casts agree totals *across* the statement (identities and
+# roll-forwards); everything else foots a column (vertical cast).
+HORIZONTAL_RULES = {
+    "balance_identity",
+    "retained_earnings_roll",
+    "cash_tie_out",
+    "ch_net_assets_identity",
+    "ch_tla_identity",
+}
 
 CHECKS_BY_LINE: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
@@ -564,8 +607,67 @@ def print_report(s: State) -> None:
     print("\n".join(s.report))
 
 
+BLUE = (0.05, 0.30, 0.95)
+
+
+@step(requires=[State.results])
+def mark_pdf(s: State) -> None:
+    """Write `<stem>.annotated.pdf` with blue chevron cast marks.
+
+    Left margin `>` = vertical cast (column footing) on that line;
+    right margin `<` = horizontal cast / roll-forward agreement.
+    Doubling (`>>` / `<<`) marks a break. A line can carry both —
+    e.g. Total assets has a footing (vertical) and the balance
+    identity (horizontal) on the same row. No-op without a PDF.
+    """
+    if not s.pdf_path:
+        return
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise TideLockError("annotating a PDF needs pymupdf: pip install pymupdf") from exc
+    src = Path(s.pdf_path)
+    out = src.with_name(f"{src.stem}.annotated.pdf")
+    doc = pymupdf.open(src)
+    seen: set[tuple[Any, ...]] = set()
+    for result in s.results:
+        loc = s.locations.get(f"{result['statement']}|{result['target']}")
+        if not loc or loc["page"] >= doc.page_count:
+            continue
+        page = doc[int(loc["page"])]
+        y = float(loc["y"]) * page.rect.height
+        if result.get("kind") == "horizontal":
+            marker = "<<" if not result["ok"] else "<"
+            # x_end is the amount box *center*; step past its right edge.
+            x = min((float(loc["x_end"]) + 0.055) * page.rect.width, page.rect.width - 18)
+        else:
+            marker = ">>" if not result["ok"] else ">"
+            x = 14.0
+        key = (int(loc["page"]), round(y), marker)
+        if key in seen:
+            continue
+        seen.add(key)
+        page.insert_text((x, y + 4), marker, fontname="hebo", fontsize=13, color=BLUE)
+    first = doc[0]
+    first.insert_text(
+        (36, first.rect.height - 18),
+        ">  vertical cast (footing)      <  horizontal cast / roll-forward      >>  break",
+        fontname="helv",
+        fontsize=7,
+        color=BLUE,
+    )
+    doc.save(out)
+    doc.close()
+    print(f"Annotated PDF: {out}")
+
+
 flow = Flow(
-    extract_pdf_lines >> parse_statements >> verify_arithmetic >> annotate_report >> print_report
+    extract_pdf_lines
+    >> parse_statements
+    >> verify_arithmetic
+    >> annotate_report
+    >> print_report
+    >> mark_pdf
 )
 
 if __name__ == "__main__":

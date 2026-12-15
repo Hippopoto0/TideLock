@@ -99,8 +99,46 @@ class TestPdfExtraction(unittest.TestCase):
             img_page.insert_image(img_page.rect, pixmap=pix)
             img_doc.save(img_pdf)
             ocr_pages = fa.pdf_page_lines(img_pdf)
-            joined = " ".join(str(t) for pg in ocr_pages for line in pg for _x, t in line)
+            joined = " ".join(str(box[1]) for pg in ocr_pages for line in pg for box in line)
             self.assertIn("NET", joined.upper().replace(" ", ""))
+
+    def test_annotated_pdf_marks_both_casts_on_same_row(self) -> None:
+        import importlib.util
+
+        if importlib.util.find_spec("pymupdf") is None:
+            self.skipTest("pymupdf not installed")
+        import tempfile
+
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = f"{tmp}/balance.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text((72, 60), "BALANCE SHEET")
+            rows = [
+                ("Current assets", "900"),
+                ("Fixed assets", "100"),
+                ("Total assets", "900"),  # footing BREAK (900 != 1000)
+                ("Total liabilities", "400"),
+                ("Total equity", "500"),  # identity: 400 + 500 == 900 verified
+            ]
+            for i, (label, amount) in enumerate(rows):
+                y = 110 + i * 30
+                page.insert_text((72, y), label)
+                page.insert_text((400, y), amount)
+            doc.save(src)
+            doc.close()
+
+            result = fa.flow.run(pdf_path=src)
+            self.assertEqual(result.status, "completed")
+            out = Path(src).with_name("balance.annotated.pdf")
+            self.assertTrue(out.exists())
+            annotated = pymupdf.open(out)
+            text = "\n".join(pg.get_text() for pg in annotated)
+            self.assertIn(">>", text)  # vertical footing break on Total assets
+            self.assertIn("<", text)  # horizontal identity on the same row
+            self.assertIn("vertical cast", text)  # legend on page 1
 
 
 if __name__ == "__main__":
