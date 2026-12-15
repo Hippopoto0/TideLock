@@ -6,6 +6,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from pydantic import ValidationError
+
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples"))
 
 import financial_accuracy as fa  # noqa: E402
@@ -187,7 +189,7 @@ class TestLlmProposedCasts(unittest.TestCase):
         self.assertEqual(by_name["op_wrong_sign"]["diff"], 165000 - 630000)
 
     def test_cast_schema_rejects_bad_sign(self) -> None:
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError):
             fa.CastCheck.model_validate(
                 {
                     "name": "x",
