@@ -306,6 +306,20 @@ class _LegacyA2uiFormat:
         return self._plugin(ctx).parse(text, self._caps(ctx))
 
 
+class _TextStreamSession:
+    """Default streaming parser when no format session exists.
+
+    Partials are the raw text deltas, so plain-text agents stream
+    (and transports get live feedback) without any format plumbing.
+    """
+
+    def feed(self, chunk: str) -> list[str]:
+        return [chunk] if chunk else []
+
+    def finish(self) -> list[str]:
+        return []
+
+
 def agent(
     *,
     model: Callable[..., Any],
@@ -453,26 +467,32 @@ def agent(
                 _model_params = {}
 
             async def _open_stream_session() -> Any:
-                if ctx is None or output_format is None:
+                if ctx is None:
                     return None
-                open_stream = getattr(output_format, "open_stream", None)
-                if not callable(open_stream):
-                    return None
-                with suppress(Exception):
-                    session = open_stream(ctx)
-                    if inspect.isawaitable(session):
-                        session = await session
-                    return session
-                return None
+                session = None
+                if output_format is not None:
+                    open_stream = getattr(output_format, "open_stream", None)
+                    if callable(open_stream):
+                        with suppress(Exception):
+                            session = open_stream(ctx)
+                            if inspect.isawaitable(session):
+                                session = await session
+                # No format session: stream raw text deltas by default.
+                return session if session is not None else _TextStreamSession()
 
             for _round in range(max_steps):
                 stream_session = await _open_stream_session()
 
-                def _emit_partials(values: Any) -> None:
-                    if ctx is None:
+                _partial_count = [0]
+
+                def _emit_partials(
+                    values: Any, _counter: Any = _partial_count, _ctx: Any = ctx
+                ) -> None:
+                    if _ctx is None:
                         return
                     for value in values or []:
-                        ctx.emit(StepOutputPartial(ctx.pid, func.__name__, value))
+                        _counter[0] += 1
+                        _ctx.emit(StepOutputPartial(_ctx.pid, func.__name__, value))
 
                 def _on_chunk(delta: str, _session: Any = stream_session) -> None:
                     if _session is None:
@@ -480,14 +500,20 @@ def agent(
                     with suppress(Exception):
                         _emit_partials(_session.feed(delta))
 
-                def _finish_stream(_session: Any = stream_session) -> None:
+                def _finish_stream(
+                    final: str, _session: Any = stream_session, _counter: Any = _partial_count
+                ) -> None:
                     if _session is None:
                         return
                     with suppress(Exception):
                         _emit_partials(_session.finish())
+                    # Non-chunking models still get one text partial so
+                    # transports/clients see uniform streaming feedback.
+                    if isinstance(_session, _TextStreamSession) and _counter[0] == 0 and final:
+                        _emit_partials([final])
 
                 _previous_sink = ctx.chunk_sink if ctx is not None else None
-                if ctx is not None and stream_session is not None:
+                if ctx is not None:
                     ctx.chunk_sink = _on_chunk
                 try:
                     if ctx is not None and "ctx" in _model_params:
@@ -502,7 +528,7 @@ def agent(
                     if ctx is not None:
                         ctx.chunk_sink = _previous_sink
                 if isinstance(response, str):
-                    _finish_stream()
+                    _finish_stream(response)
                     final_text = response
                     break
                 if not isinstance(response, dict):
@@ -515,7 +541,7 @@ def agent(
                     record_cost(float(usage["cost_usd"]))
                 tool_calls = response.get("tool_calls") or []
                 if not tool_calls:
-                    _finish_stream()
+                    _finish_stream(str(response.get("content") or ""))
                     final_text = str(response.get("content") or "")
                     break
                 messages.append(

@@ -246,6 +246,12 @@ forwarding them over SSE). Tool-call rounds discard the session;
 only the final response finishes it. `tidelock.testing.FakeModel`
 with `chunks=[...]` streams scripted responses for testing formats.
 
+Streaming works for plain text with no format at all: without a
+format session the partials are the raw text deltas, and a model
+that never chunks still produces one `StepOutputPartial` carrying
+the final text — so any `@agent` gives transports live feedback
+by default.
+
 **A2UI specifically** ships in `tidelock.a2ui` (extra: `tidelock[a2ui]`):
 `A2uiOutputFormat(plugin)` adapts `A2uiPlugin`, and the plugin-owned
 `@a2ui_agent(model=..., into=State.ui_messages, plugin=my_plugin)`

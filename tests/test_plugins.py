@@ -332,6 +332,35 @@ class TestOutputFormatAndRegistry(PluginTestCase):
         partials = [e.value for e in recorder.events if isinstance(e, StepOutputPartial)]
         self.assertEqual(partials, ["AB", "CD"])
 
+    def test_plain_text_agent_streams_deltas_by_default(self) -> None:
+        from tidelock import StepOutputPartial
+
+        @agent(model=FakeModel(["hello world"], chunks=["hello ", "world"]), into=State.brief)
+        def texter(s: State):
+            """Answer."""
+            ...
+
+        recorder = RecordingPlugin()
+        result = Flow(texter).use(recorder).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.state.brief, "hello world")
+        partials = [e.value for e in recorder.events if isinstance(e, StepOutputPartial)]
+        self.assertEqual(partials, ["hello ", "world"])
+
+    def test_plain_text_agent_emits_final_partial_without_chunking(self) -> None:
+        from tidelock import StepOutputPartial
+
+        @agent(model=lambda messages, schemas: "instant answer", into=State.brief)
+        def instant(s: State):
+            """Answer."""
+            ...
+
+        recorder = RecordingPlugin()
+        result = Flow(instant).use(recorder).run()
+        self.assertEqual(result.status, "completed")
+        partials = [e.value for e in recorder.events if isinstance(e, StepOutputPartial)]
+        self.assertEqual(partials, ["instant answer"])
+
     def test_capability_registry_resolve_and_conflict(self) -> None:
         from tidelock import CapabilityRegistry
         from tidelock.memory import Memory

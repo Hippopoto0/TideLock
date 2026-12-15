@@ -115,6 +115,17 @@ export default function App() {
     const decoder = new TextDecoder();
     let buffer = "";
     let streamingId: number | null = null;
+    const appendStreamDelta = (delta: string) => {
+      if (!delta) return;
+      if (streamingId === null) {
+        idRef.current += 1;
+        streamingId = idRef.current;
+        const id = streamingId;
+        setEntries((prev) => [...prev, { id, role: "assistant", text: "", streaming: true }]);
+      }
+      const id = streamingId;
+      setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, text: e.text + delta } : e)));
+    };
     const dropStreaming = () => {
       if (streamingId !== null) {
         const id = streamingId;
@@ -138,9 +149,15 @@ export default function App() {
           continue;
         }
         if (data.kind === "progress" && data.eventType === "StepOutputPartial") {
+          const value = data.event?.value;
+          if (typeof value === "string") {
+            // Plain-text streaming: append the delta to the live preview.
+            appendStreamDelta(value);
+            setStage("Streaming response…");
+            continue;
+          }
           // Incremental A2UI messages: render the surface as it composes.
           dropStreaming();
-          const value = data.event?.value;
           const messages = Array.isArray(value) ? value : value ? [value] : [];
           if (messages.length > 0) {
             try {
@@ -153,15 +170,7 @@ export default function App() {
         } else if (data.kind === "progress") {
           setStage(stageLabel(data.eventType, data.event));
         } else if (data.kind === "text") {
-          if (streamingId === null) {
-            idRef.current += 1;
-            streamingId = idRef.current;
-            const id = streamingId;
-            setEntries((prev) => [...prev, { id, role: "assistant", text: "", streaming: true }]);
-          }
-          const id = streamingId;
-          const delta = String(data.delta ?? "");
-          setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, text: e.text + delta } : e)));
+          appendStreamDelta(String(data.delta ?? ""));
         } else if (data.kind === "result") {
           dropStreaming();
           setStage(null);

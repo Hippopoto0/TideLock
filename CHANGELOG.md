@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Text streaming by default**: `@agent` steps without a streaming
+  format emit raw text-delta `StepOutputPartial`s (and one final-text
+  partial for non-chunking models), so plain-text agents stream and
+  give live feedback out of the box.
 - **Streaming output partials**: formats can implement
   `open_stream(ctx)` returning a `StreamParser`; models accepting
   `ctx` feed deltas via `ctx.chunk_sink` and partials emit as
