@@ -103,10 +103,25 @@ async def gather(s: State): ...
 
 Useful step-level helpers:
 
-- **Contracts** — `@step(requires=["findings"], ensures=["brief"])`, or the
-  `@requires` / `@ensures` decorators (strings or `State.findings` FieldRefs).
-  Violations fail the step with a readable `ContractError` instead of a
-  downstream `KeyError` minutes later.
+- **Typed contracts** — declare step inputs/outputs with FieldRefs
+  (`State.findings`), not magic strings: a typo'd field fails at import,
+  not mid-run. `requires` gates entry (non-empty; empty DataFrames count
+  as empty), `ensures` gates exit (non-empty output), and `writes`
+  declares produced fields (presence-checked after the step). The
+  `@requires`/`@ensures` decorators take the same FieldRefs (or strings).
+
+  ```python
+  @step(requires=[State.context], ensures=[State.answer], writes=[State.answer])
+  async def answer(s: State):
+      s.answer = await llm(f"Answer using:\n{s.context}")
+  ```
+
+  When every upstream step declares `writes`, `Flow(...)` validates at
+  construction time that each `requires` is actually produced upstream
+  (or has a non-empty initial default). Undeclared legacy steps stay
+  permissive, so adoption is incremental. `@agent(..., into=State.claims,
+  requires=[State.topic])` and `map(..., into=State.sources)` declare
+  their output field as `writes` automatically.
 - **Approval gates** — `approve("Send 40 emails?")` prompts on a TTY and
   assumes the default when headless, so CI stays runnable:
 

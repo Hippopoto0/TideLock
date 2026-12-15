@@ -45,13 +45,13 @@ class State(PipelineState):
     done: bool = False
 
 
-@step(cache=True)
+@step(cache=True, writes=[State.records])
 def fetch(s: State):
     print("    fetch: calling the (simulated) expensive source")
     s.records = [{"id": 1, "value": 10}, {"id": 2, "value": 32}]
 
 
-@step
+@step(requires=[State.records], writes=[State.total])
 def transform(s: State):
     if not _MARKER.exists():
         _MARKER.write_text("attempted")
@@ -59,7 +59,7 @@ def transform(s: State):
     s.total = sum(r["value"] for r in s.records)
 
 
-@step
+@step(requires=[State.total], writes=[State.done])
 def finish(s: State):
     s.done = True
     print(f"    total={s.total} done={s.done}")

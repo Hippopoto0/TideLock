@@ -31,28 +31,28 @@ class State(PipelineState):
     audited: bool = False
 
 
-@step
+@step(writes=[State.orders])
 def fetch_orders(s: State):
     s.orders = [{"id": 1, "total": 450.0}, {"id": 2, "total": 390.0}]
 
 
-@step
+@step(requires=[State.orders], writes=[State.total])
 def validate(s: State) -> Route:
     s.total = sum(o["total"] for o in s.orders)
     return Route.HIGH_VOLUME if s.total > 500 else Route.STANDARD
 
 
-@step
+@step(writes=[State.treatment])
 def vip_treatment(s: State):
     s.treatment = "enterprise premium workflow"
 
 
-@step
+@step(writes=[State.treatment])
 def standard_treatment(s: State):
     s.treatment = "basic workflow"
 
 
-@step
+@step(writes=[State.audited])
 def audit(s: State):
     s.audited = True
 

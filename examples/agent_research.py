@@ -94,7 +94,7 @@ def fake_model(messages, tool_schemas):
 # ── Steps ───────────────────────────────────────────────────────────────
 
 
-@step
+@step(writes=[State.queries])
 def plan(s: State):
     s.queries = [
         f"latest {s.topic} news",
@@ -103,13 +103,13 @@ def plan(s: State):
     ]
 
 
-@agent(model=fake_model, tools=[search], into="claims", max_steps=4)
+@agent(model=fake_model, tools=[search], into=State.claims, max_steps=4, requires=[State.topic])
 def research(s: State):
     """Research {s.topic} using search, then state the key claims in two sentences."""
     ...
 
 
-@step(requires=["claims"], ensures=["brief"])
+@step(requires=[State.claims, State.sources], ensures=[State.brief], writes=[State.brief])
 def approve_and_polish(s: State):
     if approve(f"Publish brief based on claims: {s.claims!r}?"):
         s.brief = f"Topic: {s.topic}\nClaims: {s.claims}\nSources fetched: {len(s.sources)}"

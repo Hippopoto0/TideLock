@@ -42,7 +42,7 @@ class State(PipelineState):
     brief: str = ""
 
 
-@step
+@step(writes=[State.queries])
 async def plan(s: State):
     await asyncio.sleep(0.05)
     s.queries = [
@@ -52,13 +52,13 @@ async def plan(s: State):
     ]
 
 
-@step(retry=RetryPolicy(attempts=3, delay=0.2))
+@step(retry=RetryPolicy(attempts=3, delay=0.2), writes=[State.news])
 async def fetch_news(s: State):
     await asyncio.sleep(0.30 + random.uniform(0, 0.05))
     s.news = ["Solar capacity additions hit a record 350 GW."]
 
 
-@step(retry=RetryPolicy(attempts=3, delay=0.2))
+@step(retry=RetryPolicy(attempts=3, delay=0.2), writes=[State.filings])
 async def fetch_filings(s: State):
     await asyncio.sleep(0.30 + random.uniform(0, 0.05))
     if _FAIL_FILINGS:
@@ -66,18 +66,18 @@ async def fetch_filings(s: State):
     s.filings = ["Form 10-K: renewable capex up 12%."]
 
 
-@step(retry=RetryPolicy(attempts=3, delay=0.2))
+@step(retry=RetryPolicy(attempts=3, delay=0.2), writes=[State.reports])
 async def fetch_reports(s: State):
     await asyncio.sleep(0.30 + random.uniform(0, 0.05))
     s.reports = ["Battery storage costs fell 18% year-on-year."]
 
 
-@step(requires=["news", "filings", "reports"])
+@step(requires=[State.news, State.filings, State.reports], writes=[State.findings])
 async def merge(s: State):
     s.findings = s.news + s.filings + s.reports
 
 
-@step(ensures=["brief"])
+@step(requires=[State.findings], ensures=[State.brief])
 async def summarise(s: State):
     lines = [f"Topic: {s.topic}", f"Generated: {datetime.now():%Y-%m-%d %H:%M}", ""]
     lines += [f"• {finding}" for finding in s.findings]

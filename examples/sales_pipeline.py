@@ -42,7 +42,7 @@ class State(PipelineState):
     summary: pd.DataFrame = pd.DataFrame()
 
 
-@step
+@step(writes=[State.csv_path])
 def generate_data(s: State):
     path = _LOGS_DIR / "sales_orders.csv"
     rows: list[dict] = []
@@ -74,13 +74,13 @@ def generate_data(s: State):
     typer.echo(f"    generated 200 orders → {path}")
 
 
-@step(requires=["csv_path"])
+@step(requires=[State.csv_path], writes=[State.orders])
 def load_data(s: State):
     s.orders = pd.read_csv(s.csv_path)
     typer.echo(f"    loaded {len(s.orders)} orders")
 
 
-@step(requires=["orders"])
+@step(requires=[State.orders], writes=[State.cleaned])
 def clean_data(s: State):
     df = s.orders.copy()
     df = df[df["quantity"] > 0]
@@ -94,7 +94,7 @@ def clean_data(s: State):
     typer.echo(f"    cleaned → {len(s.cleaned)} rows")
 
 
-@step(requires=["cleaned"])
+@step(requires=[State.cleaned], writes=[State.summary])
 def compute_summary(s: State):
     s.summary = (
         s.cleaned.groupby(["category", "month"], as_index=False)
@@ -105,7 +105,7 @@ def compute_summary(s: State):
     typer.echo(f"    summary: {len(s.summary)} rows")
 
 
-@step(requires=["cleaned", "summary"])
+@step(requires=[State.cleaned, State.summary])
 def export_results(s: State):
     s.cleaned.to_csv(_LOGS_DIR / "cleaned_orders.csv", index=False)
     s.summary.to_csv(_LOGS_DIR / "summary_by_category.csv", index=False)

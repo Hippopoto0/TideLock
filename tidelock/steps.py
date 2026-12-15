@@ -117,6 +117,7 @@ def step(
     cache: bool = False,
     requires: Any = (),
     ensures: Any = (),
+    writes: Any = (),
 ) -> Any:
     """Declare a pipeline step.
 
@@ -135,11 +136,19 @@ def step(
     sugar for ``RetryPolicy(attempts=N+1, delay=retry_delay)``. ``cache=True``
     memoises the step by a hash of its full input state (see README: caches
     are shared across runs under ``.pipeline_runs/_cache/``).
+
+    ``requires``/``ensures``/``writes`` accept strings or FieldRefs
+    (``State.cleaned``). ``requires`` gates entry (non-empty), ``ensures``
+    gates exit (non-empty), and ``writes`` declares produced fields:
+    presence-checked after the step and used by Flow to validate that
+    every ``requires`` is produced upstream (or defaulted) at graph
+    construction time. See Flow._validate_contract_wiring.
     """
     if retry is None and retries:
         retry = RetryPolicy(attempts=retries + 1, delay=retry_delay)
     req_names = _normalise_fields(requires)
     ens_names = _normalise_fields(ensures)
+    write_names = _normalise_fields(writes)
 
     def decorator(func: Callable[..., Any]) -> Node:
         step_name = name_or_func if isinstance(name_or_func, str) else func.__name__
@@ -158,6 +167,7 @@ def step(
             "cache": cache,
             "requires": req_names,
             "ensures": ens_names,
+            "writes": write_names,
         }
         if retry is None:
             return Node(step_name, func, **node_kwargs)
@@ -170,6 +180,7 @@ def step(
             cache=cache,
             requires=req_names,
             ensures=ens_names,
+            writes=write_names,
             state_cls=_infer_state_cls(func),
         )
 
@@ -259,6 +270,7 @@ def agent(
     into: FieldRef | str | None = None,
     name: str | None = None,
     cache: bool = False,
+    requires: Any = (),
 ) -> Callable[[Callable[..., Any]], Node]:
     """Declare a contained agent-loop step. The decorated body is never called.
 
@@ -391,6 +403,8 @@ def agent(
             name or func.__name__,
             runner,
             cache=cache,
+            requires=_normalise_fields(requires),
+            writes=(into_name,) if into_name else (),
             state_cls=state_cls,
             agent_config={
                 "model": model,
@@ -416,16 +430,35 @@ def pipeline() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     return decorator
 
 
+def _is_empty(value: Any) -> bool:
+    """Contract emptiness: None, empty containers/strings, empty DataFrames."""
+    if value is None:
+        return True
+    if isinstance(value, pd.DataFrame):
+        return len(value) == 0
+    return isinstance(value, (str, bytes, list, dict, set, tuple)) and len(value) == 0
+
+
 def _check_contracts(fields: tuple[str, ...], shared: BaseModel, node_name: str, kind: str) -> None:
-    """Enforce @requires/@ensures field presence (non-None, non-empty)."""
+    """Enforce @requires/@ensures: fields must exist and be non-empty."""
     for field_name in fields:
         if not hasattr(shared, field_name):
             raise ContractError(
                 f"step '{node_name}' {kind} field '{field_name}' does not exist on state"
             )
-        value = getattr(shared, field_name)
-        empty = value is None or (
-            isinstance(value, (str, bytes, list, dict, set, tuple)) and len(value) == 0
-        )
-        if empty:
+        if _is_empty(getattr(shared, field_name)):
             raise ContractError(f"step '{node_name}' {kind} field '{field_name}' is empty")
+
+
+def _check_writes(fields: tuple[str, ...], shared: BaseModel, node_name: str) -> None:
+    """Enforce @step(writes=...): declared outputs must have been produced.
+
+    Presence only (field exists and is not None) — unlike ensures, an
+    empty-but-produced value (empty list/DataFrame) still counts as written.
+    """
+    for field_name in fields:
+        if not hasattr(shared, field_name) or getattr(shared, field_name) is None:
+            raise ContractError(
+                f"step '{node_name}' declares writes=[{field_name}] "
+                "but the field is missing/None after it ran"
+            )

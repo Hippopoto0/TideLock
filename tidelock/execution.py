@@ -25,7 +25,7 @@ from tidelock.graph import Edge, MapNode, Node, SplitEdge, _Chain, _resolve_labe
 from tidelock.registry import register_flow_instance
 from tidelock.runtime import ExecutionContext, _parse_budget
 from tidelock.runtime import _current as _current_ctx
-from tidelock.steps import _check_contracts
+from tidelock.steps import _check_contracts, _check_writes, _is_empty
 from tidelock.store import DEFAULT_RUNS_DIR, RunStore, _new_pid, _validate_pid
 
 T = TypeVar("T")
@@ -208,9 +208,61 @@ class Flow:
         self.state_cls = state_cls
         self.nodes = nodes
         self.node_order = _ordered_node_names(self.start, self._transitions, self._splits)
+        self._validate_contract_wiring()
         self.on_node_start = on_node_start or self._default_on_start
         self.on_node_skip = on_node_skip or self._default_on_skip
         register_flow_instance(self)
+
+    def _validate_contract_wiring(self) -> None:
+        """Check every step's `requires` can be satisfied before it runs.
+
+        A required field is satisfied when the initial state default is
+        non-empty, or an upstream step declares it in `writes`, or some
+        upstream step declares no `writes` at all (legacy/undeclared
+        producer — permissive, since its outputs are unknown). Only when
+        every ancestor declares its writes and none produces the field
+        (and the default is empty) is the wiring rejected, at graph
+        construction time rather than mid-run.
+        """
+        requiring = [n for n in self.nodes if n.requires]
+        if not requiring:
+            return
+        try:
+            initial = self.state_cls()
+            initial_satisfied = {
+                f for f in self.state_cls.model_fields if not _is_empty(getattr(initial, f, None))
+            }
+        except Exception:
+            initial_satisfied = set()
+        parents: dict[Node, set[Node]] = {n: set() for n in self.nodes}
+        for source, targets in self._transitions.items():
+            for target in targets.values():
+                parents[target].add(source)
+        for source, targets in self._splits.items():
+            for target in targets:
+                parents[target].add(source)
+        for node in requiring:
+            ancestors: set[Node] = set()
+            stack = list(parents.get(node, set()))
+            while stack:
+                current = stack.pop()
+                if current in ancestors:
+                    continue
+                ancestors.add(current)
+                stack.extend(parents.get(current, set()))
+            for field_name in node.requires:
+                if field_name in initial_satisfied:
+                    continue
+                if any(field_name in a.writes for a in ancestors):
+                    continue
+                if any(not a.writes for a in ancestors):
+                    continue  # undeclared producer: output unknown, stay permissive
+                declared = sorted({w for a in ancestors for w in a.writes})
+                raise ValueError(
+                    f"step '{node.name}' requires field '{field_name}' but no upstream step "
+                    f"declares writes=[...] containing it (upstream writes: {declared}) "
+                    f"and the initial state default is empty. Fix the wiring or the contracts."
+                )
 
     def downstream_from(self, node_name: str) -> set[str]:
         """Names of every node reachable from *node_name* (including itself)."""
@@ -552,6 +604,7 @@ class Flow:
             result = await node.execute(shared, ctx)
             action = _resolve_label(result) if result is not None else "default"
             _check_contracts(node.ensures, shared, node.name, "ensures")
+            _check_writes(node.writes, shared, node.name)
         except Exception as exc:
             completed_at = datetime.now()
             ctx.store.save_step_meta(

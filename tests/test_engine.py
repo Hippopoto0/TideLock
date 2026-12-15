@@ -439,5 +439,82 @@ class TestNodeReuseAndStores(TideLockTestCase):
         self.assertNotIn(result.pid, RunStore(self._tmp)._list_run_ids())
 
 
+class TestTypedContracts(TideLockTestCase):
+    def test_fieldref_requires_and_writes(self) -> None:
+        @step(writes=[State.values])
+        def produce(s: State):
+            s.values.append("x")
+
+        @step(requires=[State.values], writes=[State.out])
+        def consume(s: State):
+            s.out = ",".join(s.values)
+
+        result = Flow(produce >> consume).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.state.out, "x")
+
+    def test_empty_dataframe_fails_requires(self) -> None:
+        @step
+        def make_empty(s: DFState):
+            s.df = pd.DataFrame({"x": []})
+
+        @step(requires=[DFState.df])
+        def needy(s: DFState):
+            s.seen_ts_dtype = "ran"
+
+        # Undeclared upstream producer: construction is permissive, but the
+        # runtime contract now treats an empty DataFrame as empty.
+        result = Flow(make_empty >> needy).run()
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_node, "needy")
+
+    def test_writes_presence_checked_at_runtime(self) -> None:
+        @step(writes=[DFState.df])
+        def liar(s: DFState):
+            s.seen_ts_dtype = "changed"
+
+        result = Flow(liar).run()  # df stayed None despite declaring writes
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.failed_node, "liar")
+
+    def test_graph_validation_rejects_unproduced_requires(self) -> None:
+        @step(writes=[State.values])
+        def produce(s: State):
+            s.values.append("x")
+
+        @step(requires=[State.brief])
+        def consume(s: State):
+            s.out = s.brief
+
+        with self.assertRaisesRegex(ValueError, "requires field 'brief'"):
+            Flow(produce >> consume)
+
+    def test_graph_validation_permissive_for_undeclared_upstream(self) -> None:
+        @step
+        def produce(s: State):
+            s.brief = "hi"
+
+        @step(requires=[State.brief])
+        def consume(s: State):
+            s.out = s.brief
+
+        # Legacy steps declare no writes: construction stays permissive.
+        result = Flow(produce >> consume).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.state.out, "hi")
+
+    def test_agent_and_map_declare_writes_automatically(self) -> None:
+        def fake_model(messages, tool_schemas):
+            return {"content": "answer"}
+
+        @agent(model=fake_model, into=State.brief)
+        def researcher(s: State):
+            """Answer about {s.topic}."""
+            ...
+
+        self.assertEqual(researcher.writes, ("brief",))
+        self.assertEqual(map(str, over=State.items, into=State.pages).writes, ("pages",))
+
+
 if __name__ == "__main__":
     unittest.main()

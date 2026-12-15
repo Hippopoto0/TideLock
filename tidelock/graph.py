@@ -154,6 +154,7 @@ class Node:
     cache: bool = False
     requires: tuple[str, ...] = ()
     ensures: tuple[str, ...] = ()
+    writes: tuple[str, ...] = ()
     state_cls: type[BaseModel] | None = None
     agent_config: dict[str, Any] | None = None
 
@@ -167,6 +168,11 @@ class Node:
             self,
             "ensures",
             tuple(r.name if isinstance(r, FieldRef) else str(r) for r in (self.ensures or ())),
+        )
+        object.__setattr__(
+            self,
+            "writes",
+            tuple(r.name if isinstance(r, FieldRef) else str(r) for r in (self.writes or ())),
         )
         if self.state_cls is None and self.func is not None:
             object.__setattr__(self, "state_cls", _infer_state_cls(self.func))
@@ -258,7 +264,7 @@ class MapNode(Node):
         object.__setattr__(self, "over_name", over)
         object.__setattr__(self, "into_name", into)
         object.__setattr__(self, "concurrency", max(1, concurrency))
-        super().__init__(name, func=None, state_cls=state_cls)
+        super().__init__(name, func=None, state_cls=state_cls, writes=(into,))
 
     def _item_key(self, index: int, item: Any) -> str:
         digest = hashlib.sha256(repr(item).encode()).hexdigest()[:16]

@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Typed step contracts.** `requires`/`ensures`/`writes` accept
+  `FieldRef`s (`State.cleaned`) — typo'd fields now fail at import via
+  `AttributeError` instead of mid-run. `@step(writes=[...])` declares a
+  step's outputs: presence-checked after the step runs, and used by
+  `Flow` to validate at construction time that every `requires` is
+  produced upstream (or non-empty by default); undeclared legacy steps
+  keep construction permissive. `@agent` gained `requires=` and declares
+  its `into` field as `writes` automatically, as does `map()` for its
+  `into` field. Examples and README now use FieldRefs canonically.
+
+### Fixed
+
+- Contract emptiness now treats an empty `pd.DataFrame` as empty
+  (previously only str/sequence containers counted, so
+  `requires=[State.cleaned]` passed on an empty frame).
+
 ## [0.2.0] - 2026-12-15
 
 The developer-experience release: pipelines need less ceremony to write,

@@ -26,12 +26,12 @@ class State(PipelineState):
     total: int = 0
 
 
-@step
+@step(writes=[State.records])
 def fetch(s: State):
     s.records = [{"id": 1, "value": 21}, {"id": 2, "value": 21}]
 
 
-@step
+@step(requires=[State.records], writes=[State.total])
 def process(s: State):
     for record in s.records:
         record["value"] *= 2
