@@ -700,10 +700,11 @@ BLUE = (0.05, 0.30, 0.95)
 def mark_pdf(s: State) -> None:
     """Write `<stem>.annotated.pdf` with blue chevron cast marks.
 
-    Marks sit *next to the figures*: a downward chevron just left of
-    the current-year amount marks a vertical cast (that column was
-    footed to this total); a rightward chevron just after the row's
-    last amount marks a horizontal cast / roll-forward. Chevrons are
+    Marks sit *next to the figures*: an upward chevron just left of
+    the current-year amount marks a vertical cast — the classic
+    footing tick, pointing up at the total/subtotal the column was
+    cast into; a rightward chevron just after the row's last amount
+    marks a horizontal cast / roll-forward. Chevrons are
     drawn vector strokes (blue), not text glyphs; doubling marks a
     break. A line can carry both — e.g. Total assets has a footing
     (vertical, by its amount) and the balance identity (horizontal,
@@ -719,13 +720,14 @@ def mark_pdf(s: State) -> None:
     out = src.with_name(f"{src.stem}.annotated.pdf")
     doc = pymupdf.open(src)
 
-    def draw_chevron_down(page: Any, x: float, y: float, *, double: bool) -> None:
-        # Downward chevron for vertical casts: sits left of the total
-        # amount, pointing down the column that was footed into it.
+    def draw_chevron_up(page: Any, x: float, y: float, *, double: bool) -> None:
+        # Upward chevron for vertical casts: the footing tick, sitting
+        # left of the total/subtotal amount and pointing up at it —
+        # the column above was cast into this figure.
         shape = page.new_shape()
         for i in range(2 if double else 1):
-            oy = y + i * 11
-            shape.draw_polyline([(x, oy - 6), (x + 5, oy + 4), (x + 10, oy - 6)])
+            oy = y - i * 11
+            shape.draw_polyline([(x, oy + 6), (x + 5, oy - 4), (x + 10, oy + 6)])
             shape.finish(color=BLUE, width=2.4, closePath=False)
         shape.commit()
 
@@ -757,16 +759,16 @@ def mark_pdf(s: State) -> None:
             x = min((float(loc["x_end"]) + 0.055) * page.rect.width, page.rect.width - 34)
             draw_chevron_right(page, x, y, double=not result["ok"])
         else:
-            # Just left of the current-year amount (x_fy25 is its box
-            # center; amount boxes are ~0.09 of page width).
+            # Just left of the total's current-year amount (x_fy25 is
+            # its box center; amount boxes are ~0.09 of page width).
             x = float(loc.get("x_fy25", loc["x_end"])) * page.rect.width - 52
-            draw_chevron_down(page, max(x, 10.0), y, double=not result["ok"])
+            draw_chevron_up(page, max(x, 10.0), y, double=not result["ok"])
     first = doc[0]
-    draw_chevron_down(first, 36, first.rect.height - 22, double=False)
+    draw_chevron_up(first, 36, first.rect.height - 22, double=False)
     draw_chevron_right(first, 170, first.rect.height - 22, double=False)
     first.insert_text(
         (52, first.rect.height - 18),
-        "vertical cast (column footing, by the total)",
+        "vertical cast (footing tick on the total)",
         fontname="helv",
         fontsize=8,
         color=BLUE,
