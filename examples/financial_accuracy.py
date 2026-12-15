@@ -11,10 +11,14 @@ the arithmetic an auditor would tick-and-tie:
 Every checked total gets a chevron in the report: `›` when the
 reported number ties to the computed one, `»` pointing at the line
 when it breaks (with expected value and difference). The sample data
-contains three deliberate breaks. No LLM is involved in the math —
-verification is rules, which is exactly the point: accuracy checks
-must be deterministic and replayable (note the run is checkpointed
-like every TideLock run, so `tidelock show`/`diff` work on it).
+contains three deliberate breaks.
+
+With FINANCIAL_DEMO_LLM=1, an LLM agent *proposes* the casts (which
+lines are totals/identities/roll-forwards, as signed-term structures)
+and deterministic arithmetic verifies them — the model never
+supplies or computes a number. Without it, built-in rules are used.
+Either way verification is rules: deterministic and replayable
+(every run is checkpointed, so `tidelock show`/`diff` work on it).
 
 Run:  .venv/bin/python examples/financial_accuracy.py            # built-in CSV demo
       .venv/bin/python examples/financial_accuracy.py filing.pdf  # real filing (text or OCR)
@@ -31,15 +35,18 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from tidelock import Flow, PipelineState, step
+from pydantic import BaseModel
+
+from tidelock import Flow, PipelineState, agent, step
 from tidelock.errors import TideLockError
 
 # Northwind Traders Ltd — FY2024 comparatives + FY2025 current year.
@@ -89,8 +96,33 @@ class State(PipelineState):
     page_count: int = 0
     locations: dict[str, Any] = {}
     statements: dict[str, dict[str, dict[str, int]]] = {}
+    statement_lines: str = ""
+    cast_plan: Any = None
     results: list[dict[str, Any]] = []
     report: list[str] = []
+
+
+class CastTerm(BaseModel):
+    """One signed term in a proposed cast. No amounts — labels only."""
+
+    statement: str
+    label: str
+    sign: Literal[1, -1]
+    year: Literal["fy2025", "fy2024"] = "fy2025"
+
+
+class CastCheck(BaseModel):
+    """A proposed cast: target total = signed sum of terms (verified later)."""
+
+    name: str
+    statement: str
+    target: str
+    kind: Literal["vertical", "horizontal"]
+    terms: list[CastTerm]
+
+
+class CastPlan(BaseModel):
+    checks: list[CastCheck]
 
 
 def fmt(amount: int) -> str:
@@ -291,6 +323,17 @@ def extract_pdf_lines(s: State) -> None:
     s.page_count = len(s.page_lines)
 
 
+def _format_statement_lines(statements: dict[str, dict[str, dict[str, int]]]) -> str:
+    out: list[str] = []
+    for stmt in ("income", "balance", "cashflow", "equity"):
+        if stmt not in statements:
+            continue
+        out.append(f"## {stmt}")
+        for label, amounts in statements[stmt].items():
+            out.append(f"{label} | fy2025={amounts.get('fy2025')} | fy2024={amounts.get('fy2024')}")
+    return "\n".join(out)
+
+
 @step(writes=[State.statements, State.locations])
 def parse_statements(s: State) -> None:
     """Parse the raw CSV into {statement: {line: {fy2025, fy2024}}}.
@@ -300,6 +343,7 @@ def parse_statements(s: State) -> None:
     """
     if s.page_lines:
         s.statements, s.locations = _extract_with_locations(s.page_lines)
+        s.statement_lines = _format_statement_lines(s.statements)
         return
     parsed: dict[str, dict[str, dict[str, int]]] = {}
     for row in csv.DictReader(io.StringIO(s.raw)):
@@ -308,6 +352,7 @@ def parse_statements(s: State) -> None:
             "fy2024": int(row["fy2024"]),
         }
     s.statements = parsed
+    s.statement_lines = _format_statement_lines(parsed)
 
 
 # Each rule: expected(target line) from signed terms on (statement, line, year).
@@ -494,7 +539,13 @@ RULES: list[dict[str, Any]] = [
 
 @step(requires=[State.statements], writes=[State.results])
 def verify_arithmetic(s: State) -> None:
-    """Run every footing / cross-cast / roll-forward rule for FY2025."""
+    """Run every footing / cross-cast / roll-forward rule for FY2025.
+
+    Rules come from the LLM-proposed CastPlan when present, else the
+    built-in RULES. Either way expected values are computed here from
+    parsed amounts only — proposed terms carry labels/signs, never
+    numbers — and unresolvable proposals are skipped, not trusted.
+    """
     # Resolve rule labels canonically (OCR/text labels vary in spacing
     # and punctuation) and skip rules whose lines this filing lacks.
     canon_maps = {
@@ -508,8 +559,37 @@ def verify_arithmetic(s: State) -> None:
         candidates = [canon, canon[5:] if canon.startswith("TOTAL") else "TOTAL" + canon]
         return next((canon_map[c] for c in candidates if c in canon_map), None)
 
+    rules = RULES
+    if s.cast_plan is not None:
+        plan = (
+            s.cast_plan
+            if isinstance(s.cast_plan, CastPlan)
+            else CastPlan.model_validate(s.cast_plan)
+        )
+        rules = []
+        for chk in plan.checks[:40]:
+            terms = [(t.statement, t.label, t.year, t.sign) for t in chk.terms[:12]]
+            # Guardrails: no empty checks, no tautologies (target = itself).
+            if not terms:
+                continue
+            if (
+                len(terms) == 1
+                and terms[0][3] == 1
+                and terms[0][2] == "fy2025"
+                and _canon(terms[0][1]) == _canon(chk.target)
+            ):
+                continue
+            rules.append(
+                {
+                    "name": chk.name,
+                    "statement": chk.statement,
+                    "target": chk.target,
+                    "kind": chk.kind,
+                    "terms": terms,
+                }
+            )
     results: list[dict[str, Any]] = []
-    for rule in RULES:
+    for rule in rules:
         target_label = resolve(rule["statement"], rule["target"])
         if target_label is None or "fy2025" not in s.statements[rule["statement"]][target_label]:
             continue
@@ -534,7 +614,8 @@ def verify_arithmetic(s: State) -> None:
                 "expected": expected,
                 "diff": reported - expected,
                 "ok": reported == expected,
-                "kind": "horizontal" if rule["name"] in HORIZONTAL_RULES else "vertical",
+                "kind": rule.get("kind")
+                or ("horizontal" if rule["name"] in HORIZONTAL_RULES else "vertical"),
             }
         )
     s.results = results
@@ -686,14 +767,62 @@ def mark_pdf(s: State) -> None:
     print(f"Annotated PDF: {out}")
 
 
-flow = Flow(
-    extract_pdf_lines
-    >> parse_statements
-    >> verify_arithmetic
-    >> annotate_report
-    >> print_report
-    >> mark_pdf
-)
+def _cli_model(messages: Any, tool_schemas: Any = (), ctx: Any = None) -> str:
+    """OpenCode CLI model (free tier refuses direct API calls; see a2ui demo)."""
+    transcript = "\n\n".join(f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in messages)
+    proc = subprocess.run(
+        [
+            "opencode",
+            "run",
+            "--model",
+            "opencode-go/muse-ember-1.1-free",
+            transcript + "\n\nRespond with ONLY the JSON object described. No prose.",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise TideLockError(f"opencode CLI failed: {(proc.stderr or '')[-300:]}")
+    return proc.stdout.strip()
+
+
+def _make_propose_casts(model: Any) -> Any:
+    """LLM step: propose casts as signed-term structures (no amounts)."""
+
+    @agent(model=model, structured=CastPlan, into=State.cast_plan)
+    def propose_casts(s: State):
+        """You are planning cast checks for financial statements.
+
+        Below are extracted statement lines as "label | fy2025 | fy2024".
+        Propose the arithmetic checks a reviewer would perform: every
+        subtotal/total that should foot from its components (vertical
+        casts), plus identities and roll-forwards across the statement
+        (horizontal casts: opening prior-year balance + movements =
+        closing balance; totals agreeing across sections).
+
+        Each check: target = a label below; terms = OTHER labels below
+        (or the same label with year fy2024 for roll-forwards), sign
+        +1 or -1. Never invent labels. Do NOT compute any expected
+        totals — arithmetic is verified deterministically downstream.
+        Propose at most 20 checks, most important first.
+
+        {s.statement_lines}
+        """
+        ...
+
+    return propose_casts
+
+
+_MODEL = _cli_model if os.environ.get("FINANCIAL_DEMO_LLM") else None
+_steps: list[Any] = [extract_pdf_lines, parse_statements]
+if _MODEL is not None:
+    _steps.append(_make_propose_casts(_MODEL))
+_steps += [verify_arithmetic, annotate_report, print_report, mark_pdf]
+_chain = _steps[0]
+for _step_node in _steps[1:]:
+    _chain = _chain >> _step_node
+flow = Flow(_chain)
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

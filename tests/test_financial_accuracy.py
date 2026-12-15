@@ -142,5 +142,62 @@ class TestPdfExtraction(unittest.TestCase):
             self.assertTrue(blue, "expected blue vector chevrons in annotated PDF")
 
 
+class TestLlmProposedCasts(unittest.TestCase):
+    def test_cast_plan_drives_verification(self) -> None:
+        plan = {
+            "checks": [
+                {
+                    "name": "gp",
+                    "statement": "income",
+                    "target": "Gross profit",
+                    "kind": "vertical",
+                    "terms": [
+                        {"statement": "income", "label": "Revenue", "sign": 1},
+                        {"statement": "income", "label": "COGS", "sign": -1},
+                    ],
+                },
+                {
+                    # Wrong sign proposed on purpose: deterministic
+                    # arithmetic must break it (expected 510k+120k).
+                    "name": "op_wrong_sign",
+                    "statement": "income",
+                    "target": "Operating income",
+                    "kind": "vertical",
+                    "terms": [
+                        {"statement": "income", "label": "Gross profit", "sign": 1},
+                        {"statement": "income", "label": "Sales and marketing", "sign": 1},
+                    ],
+                },
+                {
+                    "name": "bogus",
+                    "statement": "income",
+                    "target": "No Such Line",
+                    "kind": "vertical",
+                    "terms": [{"statement": "income", "label": "Revenue", "sign": 1}],
+                },
+            ]
+        }
+        result = fa.flow.run(raw=fa.RAW_CSV, cast_plan=plan)
+        self.assertEqual(result.status, "completed")
+        by_name = {r["name"]: r for r in result.state.results}
+        self.assertEqual(set(by_name), {"gp", "op_wrong_sign"})  # bogus skipped
+        self.assertTrue(by_name["gp"]["ok"])
+        self.assertFalse(by_name["op_wrong_sign"]["ok"])
+        self.assertEqual(by_name["op_wrong_sign"]["expected"], 630000)
+        self.assertEqual(by_name["op_wrong_sign"]["diff"], 165000 - 630000)
+
+    def test_cast_schema_rejects_bad_sign(self) -> None:
+        with self.assertRaises(Exception):
+            fa.CastCheck.model_validate(
+                {
+                    "name": "x",
+                    "statement": "income",
+                    "target": "Gross profit",
+                    "kind": "vertical",
+                    "terms": [{"statement": "income", "label": "Revenue", "sign": 2}],
+                }
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
