@@ -4,3 +4,5 @@ __pycache__/
 .pipeline_runs/
 .DS_Store
 examples/logs/
+
+.venv/

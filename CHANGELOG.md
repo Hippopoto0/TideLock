@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to TideLock are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/).
+
+## [Unreleased]
+
+The developer-experience release: pipelines need less ceremony to write,
+runs are addressable as `last`/`last-failed`, failures offer recovery
+instead of a traceback, and runs can be forked, edited, diffed, and
+replayed. The classic APIs (`@step("name")`, `state_cls=`,
+`(node - "label")`, `@pipeline()`, legacy `flow.run("run", pid)`) keep
+working.
+
+### Added
+
+- **Chainable `>>`** — `a >> b >> c >> d` and chains after conditional
+  edges. Bare node sequences (`Flow(a, b)` / `Flow([a, b])`) and
+  single-node flows (`Flow(step)`) also work.
+- **Inference** — `@step` bare (name from the function), `state_cls`
+  inferred from step annotations, initial state via
+  `flow.run(topic=...)` / `flow.run(State(...))`. A module-level
+  `flow = Flow(...)` is enough for `cli()`; `@pipeline()` still supported.
+- **`Run` handle** — `flow.run(...)` returns `Run(pid, status, state,
+  error, failed_node, cost_usd)` instead of exiting the process.
+  `Run.fork(at, edits={...})`, `Run.diff()`, `Run.show()`, `Run.resume()`,
+  plus `get_run()` / `list_runs()` and a hermetic `flow.test()`.
+- **Typed routing** — `node.on(Route.HAS_DATA)` accepting `StrEnum`
+  labels (the `- "label"` spelling still works).
+- **`map()` fan-out** — per-item checkpoints under `<node>/_items/`;
+  resume re-calls only unfinished items.
+- **`@agent` steps** — docstring-as-prompt agent loop contained in one
+  checkpointed node; plain-function tools, `max_steps` cap, model
+  `usage.cost_usd` recorded. The decorated body must be trivial.
+- **Step caching / replay** — `@step(cache=True)` memoises by input-state
+  hash under `.pipeline_runs/_cache/`; `--replay` on `run`/`resume`/`fork`
+  forces cache lookup for all steps.
+- **Contracts** — `@step(requires=..., ensures=...)` and the `@requires` /
+  `@ensures` decorators, failing fast with `ContractError`.
+- **Budgets & human gates** — `record_cost()` / `current_cost()`,
+  `--budget` (fails with `BudgetExceeded` before the step that would
+  exceed recorded spend), and `approve()` prompts inside steps.
+- **Run references** — `last`, `last-failed`, and `ref@node` accepted
+  everywhere a PID was.
+- **New CLI commands** — `runs`, `show [node]`, `diff <A> <B>`,
+  `fork <ref> [--set k=json] [--run]`; `resume --edit` opens the
+  predecessor checkpoint as JSON in `$EDITOR`.
+- **Interactive failure recovery** — on a TTY, a failed step offers
+  retry-node / edit-state-and-branch-resume / quit; headless runs print a
+  failure card with the exact resume command. Pretty progress lines
+  (`▸ node`, `✓ node · 0.12s`, `↩ skip (checkpoint)`).
+- **`show_run` / `diff_runs` / `apply_state_edits` / `edit_checkpoint_state`**
+  programmatic helpers backing the CLI.
+- **Examples** — `quickstart`, `conditional_routing`,
+  `failure_and_resume`, `agent_research` (flagship); `sales_pipeline`
+  and `split_pipeline` rewritten in the new idiom (their hand-rolled
+  CLIs are gone — `cli()` covers them).
+- **Test suite** — `tests/` (stdlib `unittest`, no new dependency):
+  chaining/inference, routing, failure+resume, per-item map resume,
+  cache replay, contracts, agent loop, budgets, fork+diff, split-sibling
+  preservation. CI now runs it.
+
+### Changed
+
+- Checkpoint writes are **atomic** (tempfile + `os.replace`) for msgpack,
+  CSV, `_meta`, and `metadata.json`.
+- Restored checkpoints are **validated** through the state's Pydantic
+  model; schema drift raises a node-naming `TideLockError`.
+- Branching copies **every checkpoint not downstream of the resume node**
+  (previously a BFS prefix, which dropped completed `split()` siblings
+  that sorted after the resume node and forced wasteful re-runs).
+- Run metadata gains `cost_usd` and a code **fingerprint** (graph + state
+  schema + step sources); resuming with mismatched code warns loudly
+  instead of silently loading incompatible state.
+- PIDs carry a microsecond suffix — same-second runs no longer collide.
+- `tidelock/main.py` (the console-script entry) is now an explicit demo
+  pipeline in the new idiom; the stray `hello.py` was removed.
+- Execution is capped at 10,000 node visits to fail fast on cycles.
+
+### Fixed
+
+- `_most_recent_run` / run listing no longer trip over the `_cache`
+  directory or non-run directories.
+- Agent cost recorded inside the asyncio task now propagates to the
+  returned `Run.cost_usd` (ContextVar writes don't escape tasks).
+- Fingerprint no longer includes function `repr`s (memory addresses),
+  which caused spurious mismatch warnings between processes.
+
+### Documentation
+
+- README rewritten around the new API: quickstart, feature tour
+  (contracts, cache, map, agent protocol, budgets), CLI table,
+  programmatic `Run` API, honest limitations list, updated comparison.
+- This changelog.

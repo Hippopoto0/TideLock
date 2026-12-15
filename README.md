@@ -2,33 +2,42 @@
 
 **Zero-infrastructure workflow orchestration with automatic checkpointing.**
 
-TideLock lets you write data pipelines as DAGs of Python steps. Every step is
-automatically checkpointed — so when a step fails, you fix the bug and resume
-from the failed node, skipping everything that already completed. No database,
-no scheduler, no web UI, no cloud.
+TideLock lets you write data/agent pipelines as a DAG of Python steps. Every
+step is automatically checkpointed to plain files — so when a step fails, you
+fix the bug (or fix the *state*) and resume from exactly that node, skipping
+everything that already completed. No database, no scheduler, no web UI, no
+cloud.
 
 ```bash
 pip install tidelock
 ```
 
+The whole framework in one screen — step names and the state class are
+inferred, `>>` chains, and `cli()` gives you `run`/`resume`/`runs`/`show`/
+`diff`/`fork`/`inspect` for free:
+
 ```python
-from tidelock.engine import Flow, PipelineState, cli, pipeline, step
+from tidelock import Flow, PipelineState, cli, step
+
 
 class State(PipelineState):
     records: list[dict]
+    total: int = 0
 
-@step("fetch")
-def fetch(shared: State):
-    shared.records = [{"id": 1, "value": 42}]
 
-@step("process")
-def process(shared: State):
-    for r in shared.records:
-        r["value"] *= 2
+@step
+def fetch(s: State):
+    s.records = [{"id": 1, "value": 21}, {"id": 2, "value": 21}]
 
-@pipeline()
-def construct():
-    return Flow(fetch >> process, state_cls=State)
+
+@step
+def process(s: State):
+    for record in s.records:
+        record["value"] *= 2
+    s.total = sum(r["value"] for r in s.records)
+
+
+flow = Flow(fetch >> process)  # state class inferred from annotations
 
 if __name__ == "__main__":
     cli()
@@ -36,8 +45,9 @@ if __name__ == "__main__":
 
 ```bash
 python pipeline.py run
-python pipeline.py resume run_20260101_120000
-python pipeline.py inspect
+python pipeline.py runs
+python pipeline.py show last process
+python pipeline.py resume last-failed
 ```
 
 ---
@@ -53,13 +63,20 @@ can run a pipeline:
 | **Metaflow** | AWS stack (S3, metadata service) |
 | **Airflow** | Database + scheduler + web server |
 | **Dagster** | Dagit web UI + database + daemon |
+| **LangGraph** (for durable runs) | Checkpointer backend (usually Postgres) + app server to hold pauses |
 | **TideLock** | **Nothing** — `pip install` and run |
 
-If you're building a data pipeline on a single machine — doing ETL, batch
-processing, research analysis, or LLM inference — you shouldn't need a platform
-team to get crash recovery. TideLock is the middle ground between "a raw Python
-script that loses all progress on failure" and "a full orchestration platform
-that needs a `docker-compose up`."
+If you're building a pipeline on a single machine — ETL, batch processing,
+research analysis, or LLM/agent workflows whose steps cost real money — you
+shouldn't need a platform team to get crash recovery, forking, and replay.
+TideLock is the middle ground between "a raw Python script that loses all
+progress on failure" and "a full orchestration platform that needs a
+`docker-compose up`".
+
+It is deliberately **not** a smaller LangGraph. It doesn't do model-provider
+abstraction, multi-agent roleplay, or hosted tracing. What it does, locally
+and as plain files, is the operational loop around a run: **checkpoint,
+resume, fork, diff, edit, replay**.
 
 ---
 
@@ -67,194 +84,206 @@ that needs a `docker-compose up`."
 
 ### Steps
 
-A step is a function that receives shared state and returns a routing string
-(or `None` for the default path):
+A step is a function taking shared state and optionally returning a routing
+label. Sync and async both work. `@step` works bare (name inferred), with a
+name, or with options:
 
 ```python
-@step("validate")
-def validate(shared: State) -> str | None:
-    if shared.records:
-        return "has_data"
-    return None
+@step
+async def fetch(s: State): ...
+
+
+@step("gather", retries=3, retry_delay=2.0, cache=True)
+async def gather(s: State) -> Route | None: ...
+
+
+@step(retry=RetryPolicy(attempts=4, delay=1.0, backoff=2.0, jitter=0.25, on=RateLimitError))
+async def gather(s: State): ...
 ```
 
-Steps can be sync or async:
+Useful step-level helpers:
 
-```python
-@step("fetch")
-async def fetch(shared: State):
-    async with httpx.AsyncClient() as client:
-        shared.raw = await client.get("https://api.example.com/data")
-```
+- **Contracts** — `@step(requires=["findings"], ensures=["brief"])`, or the
+  `@requires` / `@ensures` decorators (strings or `State.findings` FieldRefs).
+  Violations fail the step with a readable `ContractError` instead of a
+  downstream `KeyError` minutes later.
+- **Approval gates** — `approve("Send 40 emails?")` prompts on a TTY and
+  assumes the default when headless, so CI stays runnable:
+
+  ```python
+  if not approve(f"Publish {len(s.drafts)} drafts?"):
+      return "skipped"
+  ```
+- **Cost recording** — `record_cost(0.12)` inside any step feeds the run's
+  recorded spend, which `--budget` enforces (see CLI). TideLock can't know
+  what your API calls cost unless you tell it; recording is explicit.
+- **Caching** — `@step(cache=True)` memoises the step by a hash of the full
+  input state. Identical inputs replay from `.pipeline_runs/_cache/`
+  instead of re-calling (watch for the `↺` line). `resume --replay` applies
+  this to every step. Caches are shared across runs on the same machine and
+  only cover msgpack-serialisable fields (DataFrames are excluded).
 
 ### Graph DSL
 
-Edges are built with two operators:
+Edges chain freely, and routing labels can be `StrEnum` members (a typo is
+then a type error, not a silently dead branch):
 
 ```python
+class Route(StrEnum):
+    HAS_DATA = "has_data"
+    EMPTY = "empty"
+
+
 Flow(
-    fetch >> validate,                                # default transition
-    (validate - "has_data") >> process,               # conditional transition
-    (validate - "empty")    >> fallback,
-    state_cls=State,
+    fetch >> validate >> process,  # chains just work
+    validate.on(Route.HAS_DATA) >> enrich >> audit,
+    validate.on(Route.EMPTY) >> fallback,
+    # legacy spelling also works: (validate - "empty") >> fallback
 )
 ```
 
-| Syntax | Meaning |
-|--------|---------|
-| `node_a >> node_b` | Default transition (step returns `None`) |
-| `(node_a - "label") >> node_b` | Conditional transition (step returns `"label"`) |
-
-The start node is inferred automatically — it's the unique node that appears
-only as a source, never as a target. `Flow` raises `ValueError` if ambiguous.
-
-### State
-
-State is a Pydantic model. Two conveniences over plain `BaseModel`:
-
-```python
-class State(PipelineState):
-    topic: str = "default"
-    queries: list[str]          # auto default_factory=list
-    sources: dict[str, str]     # auto default_factory=dict
-    results: pd.DataFrame | None = None
-```
-
-1. **Bare collections** — `list`, `dict`, `set` get automatic `default_factory`.
-2. **Field references** — `State.queries` returns a `FieldRef` for use with
-   `.map()` and similar APIs, avoiding magic strings.
-
-After every step the full state is serialized automatically:
-- Plain Python values → msgpack
-- `pd.DataFrame` fields → parquet
-- `None` fields are skipped
-
-### Checkpointing
-
-Checkpoints are stored under `.pipeline_runs/<pid>/<node_name>/`:
-
-```
-.pipeline_runs/
-  run_20260602_091500/
-    metadata.json              # node order + status
-    fetch/
-      _action.msgpack          # routing value
-      records.msgpack          # per-field checkpoint
-    process/
-      _action.msgpack
-      records.msgpack
-```
-
-On `resume`, completed nodes are skipped and their checkpoints loaded to
-restore state. The source run is **never modified** — a new run directory
-is created and pre-populated with checkpoints up to the chosen node.
+`state_cls=` is inferred from step annotations when every step agrees;
+pass it explicitly if it doesn't. A bare sequence
+(`Flow([fetch, validate, process])` or `Flow(fetch, validate, process)`)
+chains sequentially. The start node is the unique node that is only a
+source; cycles are caught by an execution guard rather than looping forever.
 
 ### Concurrent steps (`split`)
 
-Run independent branches in parallel:
-
 ```python
-Flow(
-    plan >> split(fetch_news, fetch_filings, fetch_reports) >> merge,
-    state_cls=State,
-)
+Flow(plan >> split(fetch_news, fetch_filings, fetch_reports) >> merge)
 ```
 
-- Branches run via `asyncio.gather` — wall time equals the slowest branch.
-- Each branch checkpoints independently.
-- On resume, completed branches are skipped and failed ones re-run.
+Branches run via `asyncio.gather`, checkpoint independently, and — when you
+fork/resume at a failed branch — completed siblings are preserved and not
+re-run. Branches share one state object, so write to distinct fields.
 
-### Retry policies
+### Fan-out over a list (`map`)
+
+For runtime-sized lists, `map()` runs a plain callable per item with each
+item checkpointed individually. Resume re-calls only unfinished items:
 
 ```python
-# Shorthand
-@step("gather", retries=3, retry_delay=2.0)
-async def gather(shared: State): ...
-
-# Full control
-@step("gather", retry=RetryPolicy(
-    attempts=4,
-    delay=1.0,
-    backoff=2.0,          # delay doubles each attempt
-    jitter=0.25,          # ±25% random spread
-    on=RateLimitError,    # only retry this exception
-))
-async def gather(shared: State): ...
+Flow(plan >> map(fetch_page, over=State.queries, into=State.pages, concurrency=5) >> merge)
 ```
+
+`fetch_page(item)` (or `fetch_page(item, index)`) may be sync or async;
+results must be msgpack-serialisable plain values and are collected in
+order into the `into` field.
+
+### Agent steps (`@agent`)
+
+Keep the LLM loop inside one checkpointed node while the graph around it
+stays deterministic. The decorated function's docstring is the prompt
+(`{field}` / `{s.field}` are filled from state); its body must be trivial
+(`...`) — TideLock raises if you write one, since it would never run.
+
+```python
+@agent(model=my_model, tools=[search], into="brief", max_steps=8)
+def research(s: State):
+    """Research {s.topic} and write a brief citing primary sources."""
+    ...
+```
+
+`my_model` is any callable `(messages, tool_schemas) -> str | dict`
+(sync or async) returning either text or
+`{"content": ..., "tool_calls": [{"name": ..., "args": {...}}], "usage": {"cost_usd": 0.01}}`.
+Adapt any provider SDK to that shape in ~10 lines. Tools are plain
+callables (schemas generated from name/docstring/signature), usage cost is
+recorded against the run budget, and exceeding `max_steps` fails the step.
+See `examples/agent_research.py` for a runnable offline fake model.
+
+### State
+
+State is a Pydantic model. `PipelineState` adds bare-collection defaults
+(`list`/`dict`/`set` annotations get `default_factory`) and `FieldRef`s
+(`State.queries`) so `map()` etc. need no magic strings.
+
+State classes are inferred from step annotations (disable by passing
+`state_cls=`), and initial state can be given at run time:
+`flow.run(topic="renewables")` or `flow.run(State(topic="renewables"))`.
+
+### Checkpointing
+
+After every step the full state is written atomically (tempfile + rename)
+under `.pipeline_runs/<pid>/<node>/`:
+
+```text
+.pipeline_runs/
+  run_20261215_010020610775/
+    metadata.json            # node order, status, cost, code fingerprint
+    fetch/
+      _action.msgpack        # routing label
+      _meta.msgpack          # timing/status/error/cached
+      records.msgpack        # per-field checkpoints
+    fetch_page/
+      _items/                # map() per-item checkpoints
+  _cache/<step>/<hash>.msgpack
+```
+
+- Plain Python values → msgpack. `pd.DataFrame` fields → CSV (see
+  Limitations). `None` fields are skipped.
+- On `resume`, completed nodes are skipped and checkpoints restored through
+  Pydantic validation, so schema drift fails loudly at the node that
+  changed instead of mysteriously downstream.
+- Each run's `metadata.json` carries a **fingerprint** (graph + state schema
+  + step sources). Resuming after editing code prints a warning when it no
+  longer matches — it warns rather than blocks, because sometimes you know
+  exactly what changed. *Check the warning.*
+- Resume branches: the source run is **never modified**; a new run is
+  created containing every checkpoint that is not downstream of the resume
+  node (completed `split()` siblings included).
+
+### Programmatic API (`Run`)
+
+`flow.run(...)` returns a `Run` handle instead of exiting the process:
+
+```python
+result = flow.run(topic="renewables", budget="$5")
+result.status  # "completed" | "failed"
+result.failed_node  # node to resume from, when failed
+result.cost_usd  # spend recorded via record_cost/@agent
+result.state  # final shared state
+
+trial = result.fork(at="summarise", edits={"topic": "terse version"})
+trial.run()  # branches, patches predecessor state, executes
+print(result.diff(trial))
+
+# Hermetic tests: throwaway runs directory, no files left behind
+run = flow.test(topic="example")
+assert run.state.total > 0
+```
+
+`get_run("last-failed", flow).resume()`, `list_runs()`, and `show_run()`/
+`diff_runs()` cover the same operations from Python.
 
 ---
 
 ## CLI
 
-### `run`
+Run references accept a PID, `last`, `last-failed`, and fork syntax
+`last@node` — e.g. `tidelock resume last-failed`,
+`tidelock show last@fetch_filings`.
 
-Execute the pipeline from the start node:
+| Command | What it does |
+|---|---|
+| `run [--budget 5] [--replay]` | Execute from the start node |
+| `resume <ref> [-f node] [--edit] [--budget N] [--replay]` | Branch a run and resume; `--edit` opens the predecessor checkpoint as JSON in `$EDITOR` (msgpack fields only) before resuming |
+| `runs` | List stored runs with status, progress, recorded cost |
+| `show <ref> [node]` | Run summary, or one node's checkpointed fields + metadata |
+| `diff <refA> <refB>` | Per-node, per-field differences between two runs |
+| `fork <ref> [-f node] [--set field=json] [--run]` | Create a branched run, optionally patching predecessor state |
+| `inspect <ref> [node]` | Textual TUI: browse node state (JSON / DataFrame tables), regex search with `/` |
 
-```bash
-python pipeline.py run
-```
+On a TTY, a failing `run`/`resume` renders a failure card (what failed,
+what is safely checkpointed, the exact resume command) and offers
+**retry this node / edit checkpoint state & branch-resume / quit**.
+Headless runs skip the prompt and exit 1 with the card printed.
 
-### `resume <pid>`
-
-Branch a previous run into a new run, skipping completed nodes:
-
-```bash
-python pipeline.py resume run_20260602_091500
-```
-
-With `--from-node` / `-f` to skip the interactive picker:
-
-```bash
-python pipeline.py resume run_20260602_091500 --from-node validate
-```
-
-### `inspect [pid]`
-
-Open the Textual TUI to browse node state with regex search:
-
-```bash
-python pipeline.py inspect
-python pipeline.py inspect run_20260602_091500
-```
-
-The TUI shows completed (green) and failed (red) nodes. Selecting a node
-displays its state — JSON for msgpack fields, a sortable table for parquet
-fields. Press `/` to search, `Esc` to clear, `q` to quit.
-
----
-
-## Requirements
-
-Python 3.12+
-
-| Package | Role |
-|---------|------|
-| `pydantic` | State schema and validation |
-| `msgpack` | Fast binary serialization |
-| `pandas` + `pyarrow` | DataFrame serialization (parquet) |
-| `typer` | CLI |
-| `textual` | TUI inspector |
-| `questionary` | Interactive node picker |
-
----
-
-## Comparison
-
-| | TideLock | Prefect | Metaflow | Airflow |
-|---|---|---|---|---|
-| Setup | `pip install` | Server + DB | AWS stack | DB + scheduler + web UI |
-| Checkpointing | Per-step, file-based | Task retries only | Per-step, S3 | None |
-| Resume | `resume <pid> -f <node>` | Manual retry | `--origin-run-id` | None |
-| State inspection | Terminal TUI | Web UI | Web UI + CLI | Web UI |
-| Concurrent branches | `split()` via asyncio | Task runners | `@parallel` | `PythonOperator` pools |
-| DataFrame support | Native (parquet) | Via XCom | Native (S3) | Via XCom |
-| Scheduling | No | Yes | No | Yes |
-| Distributed execution | No | Yes | Yes | Yes |
-| Lines of code | ~1,200 | ~200,000+ | ~150,000+ | ~300,000+ |
-
-TideLock is not a replacement for Prefect/Airflow in production — it's for
-the stage *before* that, when you're iterating on a pipeline locally and
-don't want to stand up infrastructure just to survive a crash.
+Budgets count *recorded* cost only (`record_cost(...)` inside steps,
+`usage.cost_usd` from `@agent` models). When recorded spend reaches the
+budget, the run fails *before* the next step with `BudgetExceeded` and a
+checkpoint you can resume with a larger `--budget`.
 
 ---
 
@@ -262,12 +291,83 @@ don't want to stand up infrastructure just to survive a crash.
 
 | File | What it shows |
 |------|--------------|
-| `examples/split_pipeline.py` | Concurrent branches with `split()`, retry policies, resume on partial failure |
-
-Run the example:
+| `examples/quickstart.py` | The minimal new API: inference, chaining, `cli()` |
+| `examples/conditional_routing.py` | `StrEnum` routing with `.on(...)`, chains after conditionals |
+| `examples/failure_and_resume.py` | Crash → `show` → `resume last-failed` (or `--edit`); `cache=True` replay |
+| `examples/agent_research.py` | Flagship: `map()` per-item resume, `@agent` loop, contracts, `approve()`, budgets (offline fake model) |
+| `examples/split_pipeline.py` | Concurrent `split()` branches, retries, partial-failure resume |
+| `examples/sales_pipeline.py` | DataFrame pipeline, contracts, TUI inspection |
 
 ```bash
-cd TideLock
-uv run python examples/split_pipeline.py run
-uv run python examples/split_pipeline.py inspect
+uv run python examples/quickstart.py run
+uv run python examples/agent_research.py run
+uv run python examples/agent_research.py resume last-failed
+uv run python examples/agent_research.py show last researcher
 ```
+
+Finishing a script with `cli()` is all the CLI wiring there is; your
+pipeline module just needs a module-level `flow = Flow(...)` (or an
+`@pipeline()` constructor). The installed `tidelock` console script runs
+the built-in demo in `tidelock/main.py`.
+
+---
+
+## Comparison
+
+| | TideLock | Prefect | Metaflow | Airflow | LangGraph |
+|---|---|---|---|---|---|
+| Setup | `pip install` | Server + DB | AWS stack | DB + scheduler + web UI | Checkpointer DB for durable runs |
+| Checkpointing | Per-step, file-based, atomic | Task retries only | Per-step, S3 | None | Per-superstep, DB |
+| Resume / fork | `resume last-failed`, `fork last@node --set ...` | Manual retry | `--origin-run-id` | None | Thread re-invocation + interrupt |
+| Replay edited runs | Fork + state edits + diff, local files | — | — | — | Time travel via checkpointer |
+| State inspection | `show` CLI + terminal TUI | Web UI | Web UI + CLI | Web UI | LangSmith (hosted) |
+| Concurrent branches | `split()` + `map()` per-item checkpoints | Task runners | `@parallel` | Pools | Graph fan-out |
+| Scheduling / distribution | No | Yes | Yes | Yes | Via hosting |
+
+TideLock is not a replacement for Prefect/Airflow/LangGraph in production —
+it's for the stage *before* that, and for the local/audit-friendly corner
+the hosted platforms don't serve well: iterating on a pipeline (or agent)
+city shouldn't cost you the last hour, and where you want
+your run history as diffable files you own.
+
+---
+
+## Limitations (honest list)
+
+- **DataFrames lose dtypes.** Checkpoints are CSV; datetimes and other
+  typed columns come back as strings/objects after resume. Add explicit
+  conversions in steps that consume restored DataFrames. (Parquet was
+  tried and removed to keep the install light.)
+- **msgpack types only** for non-DataFrame fields. Arbitrary objects fail
+  at checkpoint time; wrap them in plain values.
+- **`--edit` cannot edit DataFrame fields** (they're CSV, not values).
+  Branch from an earlier node instead.
+- **Caches are machine-local and input-hash based.** Two steps with the
+  same name in different scripts share a cache namespace; the hash covers
+  the full state dump, so irrelevant field changes bust the cache.
+- **Budgets count recorded cost only.** Unrecorded API spend is invisible.
+- **`split()` branches share one mutable state object** (asyncio tasks).
+  Write distinct fields per branch; checkpoints can therefore capture a
+  sibling's in-progress field — keep branches field-disjoint.
+- **Fingerprint mismatches warn, they don't block.** Resuming edited code
+  against old checkpoints is your call; `show`/`diff` are the inspection tools.
+- **One local filesystem, one user.** No locking against two processes
+  resuming the same run concurrently; PIDs are microsecond timestamps but
+  runs are not a concurrent-workflow store.
+- Version `0.1.x`: APIs `agent`, `map`, `cache`, `Run.fork` are new and may
+  still change. The classic spellings (`@step("name")`, `state_cls=`,
+  `(node - "label")`, `@pipeline()`) are kept working.
+
+---
+
+## Requirements & development
+
+Python 3.12+. Dependencies: `pydantic`, `msgpack`, `pandas`, `typer`,
+`textual`, `questionary` (see `pyproject.toml`).
+
+```bash
+uv run python -m unittest discover -s tests   # test suite (stdlib unittest)
+uv run ruff check . && uv run ruff format --check .
+```
+
+See `CHANGELOG.md` for what changed in each release.
