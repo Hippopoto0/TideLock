@@ -378,4 +378,25 @@ uv run python -m unittest discover -s tests   # test suite (stdlib unittest)
 uv run ruff check . && uv run ruff format --check .
 ```
 
+Package layout (each submodule has one job; `tidelock.engine` is a
+compatibility shim re-exporting the old single-module API):
+
+| Module | Responsibility |
+|---|---|
+| `tidelock.state` | `PipelineState`, `FieldRef`, state inference |
+| `tidelock.graph` | `Node` (immutable), edges, `split()`/`map()`, `RetryPolicy` |
+| `tidelock.store` | `RunStore`: all checkpoint files under the runs directory |
+| `tidelock.runtime` | `ExecutionContext`, cost/budget plumbing |
+| `tidelock.steps` | `@step`, contracts, `@agent`, `approve()` |
+| `tidelock.execution` | `Flow`, `Run`, graph execution |
+| `tidelock.display` / `tidelock.editing` | `show`/`diff` rendering; `$EDITOR` checkpoint editing |
+| `tidelock.cli` | Typer commands (`cli()`, `start_flow`) |
+| `tidelock.tui` | Textual checkpoint inspector |
+
+The runs directory defaults to `./.pipeline_runs`; override per-flow with
+`Flow(..., runs_dir="path")` or globally with the `TIDLOCK_RUNS_DIR`
+environment variable. Nodes are immutable specs owned by no flow — graph
+adjacency lives on the `Flow` — so one step can be shared across flows
+and runs safely.
+
 See `CHANGELOG.md` for what changed in each release.

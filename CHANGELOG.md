@@ -62,6 +62,24 @@ working.
 
 ### Changed
 
+- **Package reorganised into focused modules** (`state`, `graph`,
+  `store`, `runtime`, `steps`, `execution`, `display`, `editing`, `cli`,
+  `tui`), with `tidelock.engine` kept as a compatibility shim re-exporting
+  the old single-module API (including legacy free persistence functions
+  bound to the default store). The public `tidelock` API is unchanged.
+- **`Node` is now an immutable spec** and graph adjacency lives on the
+  `Flow`, so one step can be shared across flows/runs without objects
+  rewiring each other. Execution state lives in an explicit
+  `ExecutionContext` instead of node attributes and holder-dict plumbing.
+- **Checkpoint storage is owned by `RunStore`** (`tidelock.store`) instead
+  of a module-global runs directory. Configure it per flow with
+  `Flow(..., runs_dir=...)` or globally via `TIDLOCK_RUNS_DIR`.
+- `KeyboardInterrupt`/`SystemExit` during a run are recorded as a failed
+  run and then re-raised, instead of being swallowed into a returned
+  `Run`. Internally deduplicated: single checkpoint-field reader,
+  step-metadata builder, and contract decorators.
+- The generated `examples/logs/brief_split.txt` sample output is no
+  longer tracked in git.
 - Checkpoint writes are **atomic** (tempfile + `os.replace`) for msgpack,
   CSV, `_meta`, and `metadata.json`.
 - Restored checkpoints are **validated** through the state's Pydantic

@@ -1,0 +1,431 @@
+"""Step declaration: @step, retry policies, contracts, @agent, approve()."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import random
+import sys
+import time
+import types
+from collections.abc import Callable
+from dataclasses import replace as dc_replace
+from typing import TYPE_CHECKING, Any
+
+import pandas as pd
+import typer
+from pydantic import BaseModel
+
+from tidelock.errors import AgentError, ContractError, TideLockError
+from tidelock.graph import Node, RetryPolicy
+from tidelock.registry import register_flow_generator
+from tidelock.runtime import record_cost
+from tidelock.state import FieldRef, _infer_state_cls
+
+if TYPE_CHECKING:
+    pass
+
+
+def _retry_warn(step_name: str, attempt: int, exc: Exception, wait: float, total: int) -> None:
+    typer.secho(
+        f"  ⟳ retrying {step_name} — attempt {attempt}/{total} — "
+        f"{type(exc).__name__}: {exc}  (again in {wait:.1f}s)",
+        fg=typer.colors.YELLOW,
+        err=True,
+    )
+
+
+def _normalise_fields(fields: Any) -> tuple[str, ...]:
+    if fields is None:
+        return ()
+    if isinstance(fields, (str, FieldRef)):
+        fields = (fields,)
+    return tuple(f.name if isinstance(f, FieldRef) else str(f) for f in fields)
+
+
+def _contract_decorator(kind: str, fields: tuple[Any, ...]) -> Callable[[Any], Any]:
+    names = _normalise_fields(fields if len(fields) != 1 else fields[0])
+
+    def wrap(target: Any) -> Any:
+        return _apply_contract(target, **{kind: names})
+
+    return wrap
+
+
+def requires(*fields: Any) -> Callable[[Any], Any]:
+    """Decorator: fail fast if any named state field is missing/empty.
+
+    Usable above or below @step, and equivalently via
+    ``@step(requires=[...])``. Accepts strings or FieldRefs
+    (``State.findings``).
+    """
+    return _contract_decorator("requires", fields)
+
+
+def ensures(*fields: Any) -> Callable[[Any], Any]:
+    """Decorator: fail if any named state field is still empty after the step."""
+    return _contract_decorator("ensures", fields)
+
+
+def _apply_contract(
+    target: Any, *, requires: tuple[str, ...] = (), ensures: tuple[str, ...] = ()
+) -> Any:
+    if isinstance(target, Node):
+        return dc_replace(
+            target,
+            requires=target.requires + tuple(requires),
+            ensures=target.ensures + tuple(ensures),
+        )
+
+    async def async_wrapped(shared: Any) -> Any:
+        _check_contracts(requires, shared, target.__name__, "requires")
+        result = await target(shared)
+        _check_contracts(ensures, shared, target.__name__, "ensures")
+        return result
+
+    def sync_wrapped(shared: Any) -> Any:
+        _check_contracts(requires, shared, target.__name__, "requires")
+        result = target(shared)
+        _check_contracts(ensures, shared, target.__name__, "ensures")
+        return result
+
+    wrapped = async_wrapped if asyncio.iscoroutinefunction(target) else sync_wrapped
+    wrapped.__name__ = target.__name__
+    wrapped.__doc__ = target.__doc__
+    wrapped.__annotations__ = getattr(target, "__annotations__", {})
+    return wrapped
+
+
+def approve(prompt: str, *, default: bool = True) -> bool:
+    """Ask a human yes/no question from inside a step.
+
+    On a TTY this prompts; in non-interactive runs (CI, piped stdin) it
+    logs and returns *default*, so pipelines stay runnable headless.
+    """
+    if not sys.stdin.isatty():
+        typer.echo(f"  ? {prompt} — non-interactive, assuming {'yes' if default else 'no'}")
+        return default
+    return bool(typer.confirm(f"  ? {prompt}", default=default))
+
+
+def step(
+    name_or_func: Any = None,
+    *,
+    retries: int = 0,
+    retry_delay: float = 1.0,
+    retry: RetryPolicy | None = None,
+    cache: bool = False,
+    requires: Any = (),
+    ensures: Any = (),
+) -> Any:
+    """Declare a pipeline step.
+
+    All of these work::
+
+        @step
+        async def gather(s: State): ...
+
+        @step("gather", retries=3, retry_delay=2.0, cache=True)
+        async def gather(s: State): ...
+
+        @step(retry=RetryPolicy(attempts=4, delay=1.0, backoff=2.0, on=RateLimitError))
+        async def gather(s: State): ...
+
+    With no name argument, the function name is used. ``retries=N`` is
+    sugar for ``RetryPolicy(attempts=N+1, delay=retry_delay)``. ``cache=True``
+    memoises the step by a hash of its full input state (see README: caches
+    are shared across runs under ``.pipeline_runs/_cache/``).
+    """
+    if retry is None and retries:
+        retry = RetryPolicy(attempts=retries + 1, delay=retry_delay)
+    req_names = _normalise_fields(requires)
+    ens_names = _normalise_fields(ensures)
+
+    def decorator(func: Callable[..., Any]) -> Node:
+        step_name = name_or_func if isinstance(name_or_func, str) else func.__name__
+
+        def _warn(attempt: int, exc: Exception, wait: float, total: int) -> None:
+            _retry_warn(step_name, attempt, exc, wait, total)
+
+        def _next_wait(current: float) -> float:
+            assert retry is not None
+            w = current * retry.backoff
+            if retry.jitter:
+                w += w * random.uniform(-retry.jitter, retry.jitter)
+            return w
+
+        node_kwargs: dict[str, Any] = {
+            "cache": cache,
+            "requires": req_names,
+            "ensures": ens_names,
+        }
+        if retry is None:
+            return Node(step_name, func, **node_kwargs)
+        if asyncio.iscoroutinefunction(func):
+            node = _build_async_retry(step_name, func, retry, _warn, _next_wait)
+        else:
+            node = _build_sync_retry(step_name, func, retry, _warn, _next_wait)
+        return dc_replace(
+            node,
+            cache=cache,
+            requires=req_names,
+            ensures=ens_names,
+            state_cls=_infer_state_cls(func),
+        )
+
+    if callable(name_or_func):
+        return decorator(name_or_func)
+    return decorator
+
+
+def _build_async_retry(
+    name: str,
+    func: Callable[..., Any],
+    policy: RetryPolicy,
+    warn: Callable[[int, Exception, float, int], None],
+    next_wait: Callable[[float], float],
+) -> Node:
+    """Wrap an async step function with retry logic."""
+
+    async def wrapped(shared: Any) -> Any:
+        wait = policy.delay
+        for attempt in range(1, policy.attempts + 1):
+            try:
+                result = await func(shared)
+                wrapped._attempts_taken = attempt
+                return result
+            except policy.on as exc:
+                wrapped._attempts_taken = attempt
+                if attempt == policy.attempts:
+                    raise
+                warn(attempt, exc, wait, policy.attempts)
+                await asyncio.sleep(wait)
+                wait = next_wait(wait)
+
+    wrapped.__name__ = func.__name__
+    wrapped.__annotations__ = getattr(func, "__annotations__", {})
+    wrapped._attempts_taken = 1
+    return Node(name, wrapped, retry=policy, state_cls=_infer_state_cls(func))
+
+
+def _build_sync_retry(
+    name: str,
+    func: Callable[..., Any],
+    policy: RetryPolicy,
+    warn: Callable[[int, Exception, float, int], None],
+    next_wait: Callable[[float], float],
+) -> Node:
+    """Wrap a synchronous step function with retry logic."""
+
+    def wrapped(shared: Any) -> Any:
+        wait = policy.delay
+        for attempt in range(1, policy.attempts + 1):
+            try:
+                result = func(shared)
+                wrapped._attempts_taken = attempt
+                return result
+            except policy.on as exc:
+                wrapped._attempts_taken = attempt
+                if attempt == policy.attempts:
+                    raise
+                warn(attempt, exc, wait, policy.attempts)
+                time.sleep(wait)
+                wait = next_wait(wait)
+
+    wrapped.__name__ = func.__name__
+    wrapped.__annotations__ = getattr(func, "__annotations__", {})
+    wrapped._attempts_taken = 1
+    return Node(name, wrapped, retry=policy, state_cls=_infer_state_cls(func))
+
+
+def _tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    try:
+        params = [
+            p.name
+            for p in inspect.signature(fn).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+        ]
+    except (TypeError, ValueError):
+        params = []
+    description = (inspect.getdoc(fn) or "").splitlines()[0] if inspect.getdoc(fn) else ""
+    return {"name": fn.__name__, "description": description, "parameters": params}
+
+
+def agent(
+    *,
+    model: Callable[..., Any],
+    tools: Any = (),
+    max_steps: int = 8,
+    into: FieldRef | str | None = None,
+    name: str | None = None,
+    cache: bool = False,
+) -> Callable[[Callable[..., Any]], Node]:
+    """Declare a contained agent-loop step. The decorated body is never called.
+
+    The docstring is the system prompt (``{field}`` / ``{s.field}`` are
+    filled from shared state), and the final assistant text is written to
+    the *into* field. This keeps the LLM loop inside one checkpointed node
+    while the graph around it stays deterministic.
+
+    *model* is any callable ``model(messages, tool_schemas)`` (sync or
+    async) returning either a string, or a dict like::
+
+        {"content": "...", "tool_calls": [{"name": "search", "args": {"q": "..."}}],
+         "usage": {"cost_usd": 0.01}}
+
+    Adapt any provider SDK to that shape in ~10 lines. Tools are plain
+    callables, invoked as ``tool(**args)``; their schemas are generated
+    from name/docstring/signature. The loop is capped at *max_steps*
+    tool rounds and raises AgentError past the cap.
+    """
+    tool_list = list(tools or ())
+    schemas = [_tool_schema(t) for t in tool_list]
+    tools_by_name = {t.__name__: t for t in tool_list}
+    into_name = into.name if isinstance(into, FieldRef) else (str(into) if into else None)
+
+    def decorator(func: Callable[..., Any]) -> Node:
+        # Guard against the classic mistake of writing a real body.
+        try:
+            import ast as _ast
+            import textwrap as _textwrap
+
+            tree = _ast.parse(_textwrap.dedent(inspect.getsource(func)))
+            fn_node = next(n for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef))
+            body = [
+                s
+                for s in fn_node.body
+                if not (
+                    isinstance(s, _ast.Expr)
+                    and isinstance(s.value, _ast.Constant)
+                    and isinstance(s.value.value, str)
+                )
+            ]
+            non_trivial = [
+                s
+                for s in body
+                if not isinstance(s, _ast.Pass)
+                and not (
+                    isinstance(s, _ast.Expr)
+                    and isinstance(s.value, _ast.Constant)
+                    and s.value.value is Ellipsis
+                )
+            ]
+            if non_trivial:
+                raise TideLockError(
+                    f"@agent function '{func.__name__}' has a body, which would never run. "
+                    "Put instructions in the docstring, or use @step for normal code."
+                )
+        except (OSError, TypeError, StopIteration):
+            pass
+        prompt_template = inspect.getdoc(func) or ""
+        state_cls = _infer_state_cls(func)
+
+        async def runner(shared: Any) -> None:
+            values = {
+                k: v for k, v in shared.model_dump().items() if not isinstance(v, pd.DataFrame)
+            }
+            values["s"] = types.SimpleNamespace(**values)
+            try:
+                system_prompt = prompt_template.format_map(values)
+            except (KeyError, IndexError, ValueError) as exc:
+                raise AgentError(
+                    f"agent '{func.__name__}' prompt references a missing state field: {exc}"
+                ) from exc
+            messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+            final_text = ""
+            for _round in range(max_steps):
+                response = model(messages, schemas)
+                if inspect.isawaitable(response):
+                    response = await response
+                if isinstance(response, str):
+                    final_text = response
+                    break
+                if not isinstance(response, dict):
+                    raise AgentError(
+                        f"model for agent '{func.__name__}' must return str or dict, "
+                        f"got {type(response).__name__}"
+                    )
+                usage = response.get("usage") or {}
+                if isinstance(usage, dict) and usage.get("cost_usd"):
+                    record_cost(float(usage["cost_usd"]))
+                tool_calls = response.get("tool_calls") or []
+                if not tool_calls:
+                    final_text = str(response.get("content") or "")
+                    break
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": str(response.get("content") or ""),
+                        "tool_calls": tool_calls,
+                    }
+                )
+                for call in tool_calls:
+                    tool_name = call.get("name")
+                    tool_fn = tools_by_name.get(tool_name)
+                    if tool_fn is None:
+                        raise AgentError(
+                            f"agent '{func.__name__}' model called unknown tool '{tool_name}'"
+                        )
+                    tool_result = tool_fn(**(call.get("args") or {}))
+                    if inspect.isawaitable(tool_result):
+                        tool_result = await tool_result
+                    messages.append(
+                        {"role": "tool", "name": tool_name, "content": str(tool_result)}
+                    )
+            else:
+                raise AgentError(
+                    f"agent '{func.__name__}' exceeded max_steps={max_steps} tool rounds"
+                )
+            target = into_name
+            if target is None and "agent_output" in getattr(shared, "model_fields", {}):
+                target = "agent_output"
+            if target is None:
+                raise AgentError(
+                    f"agent '{func.__name__}' needs into=<field> (or an 'agent_output' "
+                    "state field) to store its result"
+                )
+            setattr(shared, target, final_text)
+
+        runner.__name__ = func.__name__
+        return Node(
+            name or func.__name__,
+            runner,
+            cache=cache,
+            state_cls=state_cls,
+            agent_config={
+                "model": model,
+                "tools": tool_list,
+                "max_steps": max_steps,
+                "into": into_name,
+            },
+        )
+
+    return decorator
+
+
+def pipeline() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator that registers a function as the pipeline graph constructor.
+
+    The decorated function should return a :class:`Flow` instance.
+    """
+
+    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+        register_flow_generator(func)
+        return func
+
+    return decorator
+
+
+def _check_contracts(fields: tuple[str, ...], shared: BaseModel, node_name: str, kind: str) -> None:
+    """Enforce @requires/@ensures field presence (non-None, non-empty)."""
+    for field_name in fields:
+        if not hasattr(shared, field_name):
+            raise ContractError(
+                f"step '{node_name}' {kind} field '{field_name}' does not exist on state"
+            )
+        value = getattr(shared, field_name)
+        empty = value is None or (
+            isinstance(value, (str, bytes, list, dict, set, tuple)) and len(value) == 0
+        )
+        if empty:
+            raise ContractError(f"step '{node_name}' {kind} field '{field_name}' is empty")

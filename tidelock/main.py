@@ -11,7 +11,7 @@ from enum import StrEnum
 
 import pandas as pd
 
-from tidelock.engine import Flow, PipelineState, cli, step
+from tidelock import Flow, PipelineState, cli, step
 
 
 class Route(StrEnum):

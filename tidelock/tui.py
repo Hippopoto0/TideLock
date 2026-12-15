@@ -23,7 +23,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from tidelock.engine import RUNS_DIR, load_dataframe_checkpoint, load_step_meta
+from tidelock.store import RunStore, load_dataframe_checkpoint
 
 SEARCH_CONTEXT_CHARS = 80
 MAX_SEARCH_MATCHES = 100
@@ -106,12 +106,13 @@ class NodeInspectorApp(App):
         ("q", "quit", "Exit Node Viewer"),
     ]
 
-    def __init__(self, pid: str, node_name: str) -> None:
+    def __init__(self, pid: str, node_name: str, store: RunStore | None = None) -> None:
         super().__init__()
-        self.pid = pid
+        self.store = store or RunStore()
+        self.pid = self.store.resolve_run_ref(pid)
         self.node_name = node_name
-        self.node_dir = os.path.join(RUNS_DIR, pid, node_name)
-        self.step_meta: dict[str, Any] | None = load_step_meta(pid, node_name)
+        self.node_dir = self.store.node_dir(self.pid, node_name)
+        self.step_meta: dict[str, Any] | None = self.store.load_step_meta(self.pid, node_name)
         self.variables: list[str] = []
         if os.path.exists(self.node_dir):
             self.variables = sorted(f for f in os.listdir(self.node_dir) if not f.startswith("_"))

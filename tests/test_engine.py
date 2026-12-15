@@ -5,6 +5,7 @@ Run with:  uv run python -m unittest discover -s tests
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import unittest
@@ -12,15 +13,17 @@ from enum import StrEnum
 
 import pandas as pd
 
-import tidelock.engine as eng
+import tidelock.execution as exe
 from tidelock import (
     AgentError,
     BudgetExceeded,
     Flow,
     PipelineState,
     agent,
+    get_run,
     map,
     record_cost,
+    show_run,
     step,
 )
 
@@ -49,11 +52,11 @@ class Route(StrEnum):
 class TideLockTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.mkdtemp()
-        self._old_runs = eng.RUNS_DIR
-        eng.RUNS_DIR = self._tmp
+        self._old_runs = exe.DEFAULT_RUNS_DIR
+        exe.DEFAULT_RUNS_DIR = self._tmp
 
     def tearDown(self) -> None:
-        eng.RUNS_DIR = self._old_runs
+        exe.DEFAULT_RUNS_DIR = self._old_runs
         shutil.rmtree(self._tmp, ignore_errors=True)
 
 
@@ -76,7 +79,7 @@ class TestGraphAndInference(TideLockTestCase):
         result = flow.run(topic="demo")
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.state.values, ["a", "b", "demo:c"])
-        self.assertTrue(eng.load_run_summary(result.pid)["fingerprint"])
+        self.assertTrue(result.store.load_run_summary(result.pid)["fingerprint"])
 
     def test_bare_node_list_chain(self) -> None:
         @step
@@ -133,9 +136,9 @@ class TestFailureAndResume(TideLockTestCase):
         self.assertEqual(failed.status, "failed")
         self.assertEqual(failed.failed_node, "beta")
         self.assertIsInstance(failed.error, RuntimeError)
-        self.assertEqual(eng.resolve_run_ref("last-failed"), failed.pid)
+        self.assertEqual(failed.store.resolve_run_ref("last-failed"), failed.pid)
 
-        resumed = eng.get_run("last-failed", flow).resume()
+        resumed = get_run("last-failed", flow).resume()
         self.assertEqual(resumed.status, "completed")
         self.assertEqual(calls, {"a": 1, "b": 2})
         self.assertEqual(resumed.state.values, ["a", "b"])
@@ -294,9 +297,9 @@ class TestShowAliases(TideLockTestCase):
             s.out = "hello"
 
         result = Flow(only).run()
-        self.assertEqual(eng.resolve_run_ref("last"), result.pid)
-        self.assertIn("only", eng.show_run("last"))
-        self.assertIn("hello", eng.show_run("last", "only"))
+        self.assertEqual(result.store.resolve_run_ref("last"), result.pid)
+        self.assertIn("only", show_run(result.store, "last"))
+        self.assertIn("hello", show_run(result.store, "last", "only"))
 
 
 class TestSplitBranchPreservesSiblings(TideLockTestCase):
@@ -371,14 +374,14 @@ class TestDataFrameSQLite(TideLockTestCase):
         self.assertEqual(failed.status, "failed")
 
         # Checkpoint on disk is SQLite, with dtypes intact.
-        fields = eng.load_checkpoint_fields(failed.pid, "make")
+        fields = failed.store.load_checkpoint_fields(failed.pid, "make")
         df = fields["df"]
         self.assertTrue(str(df["ts"].dtype).startswith("datetime64"))
         self.assertEqual(str(df["i"].dtype), "Int64")
         self.assertEqual(df["i"].isna().sum(), 1)
         self.assertEqual(df["label"].tolist(), ["a", "b"])
 
-        resumed = eng.get_run(failed.pid, flow).resume()
+        resumed = get_run(failed.pid, flow).resume()
         self.assertEqual(resumed.status, "completed")
         self.assertTrue(resumed.state.seen_ts_dtype.startswith("datetime64"))
 
@@ -391,11 +394,49 @@ class TestDataFrameSQLite(TideLockTestCase):
         result = flow.run()
         self.assertEqual(result.status, "completed")
         # Simulate a pre-SQLite run by writing the legacy CSV encoding.
-        node_dir = eng.os.path.join(eng.RUNS_DIR, result.pid, "make")
-        pd.DataFrame({"x": [7, 8]}).to_csv(eng.os.path.join(node_dir, "df.csv"), index=True)
-        eng.os.unlink(eng.os.path.join(node_dir, "df.sqlite"))
-        fields = eng.load_checkpoint_fields(result.pid, "make")
+        node_dir = os.path.join(result.store.runs_dir, result.pid, "make")
+        pd.DataFrame({"x": [7, 8]}).to_csv(os.path.join(node_dir, "df.csv"), index=True)
+        os.unlink(os.path.join(node_dir, "df.sqlite"))
+        fields = result.store.load_checkpoint_fields(result.pid, "make")
         self.assertEqual(fields["df"]["x"].tolist(), [7, 8])
+
+
+class TestNodeReuseAndStores(TideLockTestCase):
+    def test_same_node_shared_by_two_flows(self) -> None:
+        @step
+        def shared_step(s: State):
+            s.values.append("shared")
+
+        @step
+        def ending_a(s: State):
+            s.out = "a"
+
+        @step
+        def ending_b(s: State):
+            s.out = "b"
+
+        flow_a = Flow(shared_step >> ending_a)
+        flow_b = Flow(shared_step >> ending_b)
+        # Nodes are immutable specs: building flow_b must not rewire flow_a.
+        result_a = flow_a.run()
+        result_b = flow_b.run()
+        self.assertEqual((result_a.state.out, result_a.state.values), ("a", ["shared"]))
+        self.assertEqual((result_b.state.out, result_b.state.values), ("b", ["shared"]))
+
+    def test_custom_runs_dir_isolates_runs(self) -> None:
+        @step
+        def only(s: State):
+            s.out = "custom"
+
+        custom = os.path.join(self._tmp, "custom-runs")
+        result = Flow(only, runs_dir=custom).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.store.runs_dir, custom)
+        self.assertIn(result.pid, result.store._list_run_ids())
+        # The default (patched) runs dir did not gain this run.
+        from tidelock.store import RunStore
+
+        self.assertNotIn(result.pid, RunStore(self._tmp)._list_run_ids())
 
 
 if __name__ == "__main__":
