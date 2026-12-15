@@ -221,8 +221,13 @@ under `.pipeline_runs/<pid>/<node>/`:
   _cache/<step>/<hash>.msgpack
 ```
 
-- Plain Python values → msgpack. `pd.DataFrame` fields → CSV (see
-  Limitations). `None` fields are skipped.
+- Plain Python values → msgpack. `pd.DataFrame` fields → a per-field
+  SQLite file (`<field>.sqlite`, tables `data` + dtype sidecar tables),
+  written atomically via tempfile + rename — inspectable with the
+  `sqlite3` CLI, and dtypes survive the round trip. Frames SQLite refuses
+  (duplicate column names, 0-column frames with rows) fall back to the
+  legacy CSV encoding. Pre-SQLite CSV checkpoints still load. `None`
+  fields are skipped.
 - On `resume`, completed nodes are skipped and checkpoints restored through
   Pydantic validation, so schema drift fails loudly at the node that
   changed instead of mysteriously downstream.
@@ -334,14 +339,17 @@ your run history as diffable files you own.
 
 ## Limitations (honest list)
 
-- **DataFrames lose dtypes.** Checkpoints are CSV; datetimes and other
-  typed columns come back as strings/objects after resume. Add explicit
-  conversions in steps that consume restored DataFrames. (Parquet was
-  tried and removed to keep the install light.)
+- **DataFrame storage is per-field SQLite, not one database per run.**
+  That keeps the file-per-field layout (easy branching/copying/inspection)
+  while gaining typed, atomic storage via the stdlib — no new dependency.
+  Caveats: a column literally named `index` can collide with the stored
+  index column, exotic frames fall back to legacy CSV (dtype loss
+  applies there), and `.sqlite` checkpoints are binary — use
+  `tidelock show`/`inspect` rather than eyeballing them.
 - **msgpack types only** for non-DataFrame fields. Arbitrary objects fail
   at checkpoint time; wrap them in plain values.
-- **`--edit` cannot edit DataFrame fields** (they're CSV, not values).
-  Branch from an earlier node instead.
+- **`--edit` cannot edit DataFrame fields** (they're stored frames, not
+  JSON values). Branch from an earlier node instead.
 - **Caches are machine-local and input-hash based.** Two steps with the
   same name in different scripts share a cache namespace; the hash covers
   the full state dump, so irrelevant field changes bust the cache.

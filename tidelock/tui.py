@@ -23,7 +23,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from tidelock.engine import RUNS_DIR, load_step_meta
+from tidelock.engine import RUNS_DIR, load_dataframe_checkpoint, load_step_meta
 
 SEARCH_CONTEXT_CHARS = 80
 MAX_SEARCH_MATCHES = 100
@@ -323,7 +323,12 @@ class NodeInspectorApp(App):
         self.current_text = ""
         self.view_kind = None
 
-        if ext == ".csv":
+        if ext == ".sqlite":
+            df = load_dataframe_checkpoint(file_path)
+            self.view_kind = "dataframe"
+            self.current_data = df
+            self.current_text = df.to_csv(index=False)
+        elif ext == ".csv":
             df = pd.read_csv(file_path, index_col=0)
             self.view_kind = "dataframe"
             self.current_data = df

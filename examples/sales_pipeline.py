@@ -1,12 +1,11 @@
 """
-examples/sales_pipeline.py — CSV/DataFrame pipeline with checkpointing
-=======================================================================
+examples/sales_pipeline.py — DataFrame pipeline with checkpointing
+====================================================================
 
-Generates synthetic sales data, loads/cleans it as DataFrames, computes
-a summary, and exports results. DataFrames are checkpointed between
-steps so the TUI/`show` can display them; note CSV checkpoints do not
-preserve dtypes (datetimes come back as strings on resume — see README
-"Limitations").
+Generates synthetic sales data (as CSV), loads/cleans it as DataFrames,
+computes a summary, and exports results. Between steps, DataFrames are
+checkpointed as per-field SQLite files with their dtypes intact, so
+resume and the TUI/`show` see exactly what the step produced.
 
 Run:
     uv run python examples/sales_pipeline.py run

@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from enum import StrEnum
 
+import pandas as pd
+
 import tidelock.engine as eng
 from tidelock import (
     AgentError,
@@ -30,6 +32,13 @@ class State(PipelineState):
     values: list[str]
     out: str = ""
     brief: str = ""
+
+
+class DFState(PipelineState):
+    model_config = {"arbitrary_types_allowed": True}
+
+    df: pd.DataFrame | None = None
+    seen_ts_dtype: str = ""
 
 
 class Route(StrEnum):
@@ -333,6 +342,60 @@ class TestSplitBranchPreservesSiblings(TideLockTestCase):
         self.assertEqual(rerun.status, "completed")
         # Completed siblings must NOT re-run; only the failed branch does.
         self.assertEqual(calls, {"news": 0, "filings": 1, "reports": 0})
+
+
+class TestDataFrameSQLite(TideLockTestCase):
+    def test_dataframe_dtypes_survive_checkpoint_and_resume(self) -> None:
+        attempts = {"n": 0}
+
+        @step
+        def make(s: DFState):
+            s.df = pd.DataFrame(
+                {
+                    "ts": pd.to_datetime(["2026-01-01", "2026-01-02"]),
+                    "i": pd.array([1, None], dtype="Int64"),
+                    "f": [1.5, 2.5],
+                    "label": ["a", "b"],
+                }
+            )
+
+        @step
+        def check(s: DFState):
+            attempts["n"] += 1
+            s.seen_ts_dtype = str(s.df["ts"].dtype)
+            if attempts["n"] == 1:
+                raise RuntimeError("crash so the next attempt resumes from checkpoint")
+
+        flow = Flow(make >> check)
+        failed = flow.run()
+        self.assertEqual(failed.status, "failed")
+
+        # Checkpoint on disk is SQLite, with dtypes intact.
+        fields = eng.load_checkpoint_fields(failed.pid, "make")
+        df = fields["df"]
+        self.assertTrue(str(df["ts"].dtype).startswith("datetime64"))
+        self.assertEqual(str(df["i"].dtype), "Int64")
+        self.assertEqual(df["i"].isna().sum(), 1)
+        self.assertEqual(df["label"].tolist(), ["a", "b"])
+
+        resumed = eng.get_run(failed.pid, flow).resume()
+        self.assertEqual(resumed.status, "completed")
+        self.assertTrue(resumed.state.seen_ts_dtype.startswith("datetime64"))
+
+    def test_legacy_csv_checkpoint_still_loads(self) -> None:
+        @step
+        def make(s: DFState):
+            s.df = pd.DataFrame({"x": [1, 2]})
+
+        flow = Flow(make)
+        result = flow.run()
+        self.assertEqual(result.status, "completed")
+        # Simulate a pre-SQLite run by writing the legacy CSV encoding.
+        node_dir = eng.os.path.join(eng.RUNS_DIR, result.pid, "make")
+        pd.DataFrame({"x": [7, 8]}).to_csv(eng.os.path.join(node_dir, "df.csv"), index=True)
+        eng.os.unlink(eng.os.path.join(node_dir, "df.sqlite"))
+        fields = eng.load_checkpoint_fields(result.pid, "make")
+        self.assertEqual(fields["df"]["x"].tolist(), [7, 8])
 
 
 if __name__ == "__main__":

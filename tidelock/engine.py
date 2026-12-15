@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import typing
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TypeVar
 
 import msgpack
@@ -845,8 +847,7 @@ class Flow:
         ]
         typer.secho("\n".join(lines), fg=typer.colors.RED, err=True)
         typer.secho(
-            "   Hint: if this is a resume, restored state may differ in type "
-            "(CSV checkpoints lose DataFrame dtypes). "
+            "   Hint: if this is a resume, restored state may differ in type. "
             "Use `tidelock show last <node>` to inspect what was restored.",
             fg=typer.colors.YELLOW,
             err=True,
@@ -1410,6 +1411,95 @@ def load_run_summary(pid: str) -> dict | None:
         return json.load(f)
 
 
+def save_dataframe_checkpoint(df: pd.DataFrame, path: str) -> None:
+    """Write *df* to *path* as SQLite, atomically, with a dtype sidecar.
+
+    Layout: table ``data`` (the frame, index included) plus
+    ``_tidelock_meta``/``_tidelock_dtypes`` recording column labels and
+    dtypes so datetimes, nullable ints, bools, etc. round-trip — the
+    property CSV checkpoints lacked. The file is written to a temp name
+    in the same directory and `os.replace`d into place.
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".db")
+    os.close(fd)
+    try:
+        con = sqlite3.connect(tmp)
+        try:
+            con.execute("CREATE TABLE _tidelock_meta (key TEXT PRIMARY KEY, value TEXT)")
+            columns_meta = [{"kind": type(c).__name__, "value": str(c)} for c in df.columns]
+            meta = {
+                "columns_json": json.dumps(columns_meta),
+                "index_name": json.dumps(df.index.name),
+                "index_dtype": json.dumps(str(df.index.dtype)),
+            }
+            con.executemany("INSERT INTO _tidelock_meta (key, value) VALUES (?, ?)", meta.items())
+            con.execute("CREATE TABLE _tidelock_dtypes (pos INTEGER, dtype TEXT)")
+            con.executemany(
+                "INSERT INTO _tidelock_dtypes (pos, dtype) VALUES (?, ?)",
+                [(pos, str(dtype)) for pos, dtype in enumerate(df.dtypes)],
+            )
+            if len(df.columns) > 0:
+                df.to_sql("data", con, index=True, if_exists="replace")
+            con.commit()
+        finally:
+            con.close()
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_dataframe_checkpoint(path: str) -> pd.DataFrame:
+    """Read a DataFrame written by :func:`save_dataframe_checkpoint`."""
+    con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        meta: dict[str, Any] = {}
+        dtypes: list[str] = []
+        if "_tidelock_meta" in tables:
+            meta = {
+                k: json.loads(v) for k, v in con.execute("SELECT key, value FROM _tidelock_meta")
+            }
+        if "_tidelock_dtypes" in tables:
+            dtypes = [
+                row[0] for row in con.execute("SELECT dtype FROM _tidelock_dtypes ORDER BY pos")
+            ]
+        if "data" not in tables:
+            df = pd.DataFrame()
+        else:
+            sql_cols = [row[1] for row in con.execute('PRAGMA table_info("data")')]
+            index_name = meta.get("index_name") or "index"
+            index_col = index_name if index_name in sql_cols else sql_cols[0]
+            df = pd.read_sql('SELECT * FROM "data"', con, index_col=index_col)
+    finally:
+        con.close()
+    columns_meta = meta.get("columns_json") or []
+    if len(columns_meta) == len(df.columns):
+        labels = [
+            int(m["value"]) if m.get("kind") == "int" else m.get("value") for m in columns_meta
+        ]
+        df.columns = pd.Index(labels)
+    for pos, dtype in enumerate(dtypes):
+        if pos < len(df.columns):
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                converted = df.iloc[:, pos].astype(dtype)
+                if df.columns.is_unique:
+                    df[df.columns[pos]] = converted
+                else:
+                    df.iloc[:, pos] = converted.values
+    index_dtype = meta.get("index_dtype")
+    if index_dtype:
+        with contextlib.suppress(ValueError, TypeError):
+            df.index = df.index.astype(index_dtype)
+    df.index.name = meta.get("index_name")
+    return df
+
+
 def save_node_state(pid: str, node_name: str, shared: BaseModel) -> None:
     """Serialize all non-None state fields for a node.
 
@@ -1422,9 +1512,21 @@ def save_node_state(pid: str, node_name: str, shared: BaseModel) -> None:
         if value is None:
             continue
         if isinstance(value, pd.DataFrame):
-            tmp_csv = os.path.join(node_dir, f".tmp-{key}.csv")
-            value.to_csv(tmp_csv, index=True)
-            os.replace(tmp_csv, os.path.join(node_dir, f"{key}.csv"))
+            sqlite_path = os.path.join(node_dir, f"{key}.sqlite")
+            csv_path = os.path.join(node_dir, f"{key}.csv")
+            try:
+                save_dataframe_checkpoint(value, sqlite_path)
+                with contextlib.suppress(OSError):
+                    os.unlink(csv_path)  # stale legacy file from an earlier checkpoint
+            except Exception:
+                # Exotic frames SQLite/pandas refuse (duplicate column names,
+                # 0-column frames with rows, …) fall back to the legacy CSV
+                # encoding so checkpointing never fails on frame shape alone.
+                tmp_csv = os.path.join(node_dir, f".tmp-{key}.csv")
+                value.to_csv(tmp_csv, index=True)
+                os.replace(tmp_csv, csv_path)
+                with contextlib.suppress(OSError):
+                    os.unlink(sqlite_path)
         else:
             _atomic_write_bytes(
                 os.path.join(node_dir, f"{key}.msgpack"),
@@ -1452,14 +1554,18 @@ def load_node_checkpoint(
     (default) the restored fields are run through the state's Pydantic
     model, so a checkpoint that no longer matches the schema fails loudly
     here — naming the node — instead of mysteriously downstream.
-    DataFrame (CSV) fields are exempt from revalidation: CSV does not
-    preserve dtypes, and the DataFrame itself is already the value.
+    DataFrame fields are exempt from revalidation — the DataFrame itself
+    is the value; its dtypes are restored from the SQLite sidecar.
+    Legacy CSV DataFrame checkpoints (pre-SQLite runs) still load.
     """
     node_dir = os.path.join(RUNS_DIR, pid, node_name)
     loaded: dict[str, Any] = {}
     for csv_file in glob.glob(os.path.join(node_dir, "*.csv")):
         key = os.path.splitext(os.path.basename(csv_file))[0]
         loaded[key] = pd.read_csv(csv_file, index_col=0)
+    for db_file in glob.glob(os.path.join(node_dir, "*.sqlite")):
+        key = os.path.splitext(os.path.basename(db_file))[0]
+        loaded[key] = load_dataframe_checkpoint(db_file)
     for m_file in glob.glob(os.path.join(node_dir, "*.msgpack")):
         key = os.path.splitext(os.path.basename(m_file))[0]
         if key in ("_action", "_meta"):
@@ -1496,6 +1602,9 @@ def load_checkpoint_fields(pid: str, node_name: str) -> dict[str, Any]:
     for csv_file in sorted(glob.glob(os.path.join(node_dir, "*.csv"))):
         key = os.path.splitext(os.path.basename(csv_file))[0]
         fields[key] = pd.read_csv(csv_file, index_col=0)
+    for db_file in sorted(glob.glob(os.path.join(node_dir, "*.sqlite"))):
+        key = os.path.splitext(os.path.basename(db_file))[0]
+        fields[key] = load_dataframe_checkpoint(db_file)
     for m_file in sorted(glob.glob(os.path.join(node_dir, "*.msgpack"))):
         key = os.path.splitext(os.path.basename(m_file))[0]
         if key in ("_action", "_meta"):
@@ -1601,17 +1710,18 @@ def diff_runs(pid_a: str, pid_b: str) -> str:
 def apply_state_edits(pid: str, node_name: str, edits: dict[str, Any]) -> dict[str, Any]:
     """Patch msgpack fields of a checkpoint in place; return the old values.
 
-    DataFrame (CSV) fields cannot be patched this way and are rejected
-    with a clear error — edit those in code, or branch from an earlier node.
+    DataFrame fields cannot be patched this way and are rejected with a
+    clear error — edit those in code, or branch from an earlier node.
     """
     pid = resolve_run_ref(pid)
     node_dir = os.path.join(RUNS_DIR, pid, node_name)
     old_values: dict[str, Any] = {}
     for key, value in edits.items():
-        csv_path = os.path.join(node_dir, f"{key}.csv")
-        if os.path.exists(csv_path):
+        dataframe_path = os.path.join(node_dir, f"{key}.sqlite")
+        legacy_csv_path = os.path.join(node_dir, f"{key}.csv")
+        if os.path.exists(dataframe_path) or os.path.exists(legacy_csv_path):
             raise TideLockError(
-                f"field '{key}' is a DataFrame (CSV) checkpoint and cannot be edited as a value"
+                f"field '{key}' is a DataFrame checkpoint and cannot be edited as a value"
             )
         msgpack_path = os.path.join(node_dir, f"{key}.msgpack")
         if os.path.exists(msgpack_path):

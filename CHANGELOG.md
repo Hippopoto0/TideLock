@@ -73,6 +73,15 @@ working.
   schema + step sources); resuming with mismatched code warns loudly
   instead of silently loading incompatible state.
 - PIDs carry a microsecond suffix — same-second runs no longer collide.
+- **DataFrame checkpoints are now SQLite** (`<field>.sqlite` per field:
+  a `data` table plus dtype/column sidecar tables, written atomically).
+  Dtypes (datetimes, nullable ints, bools) round-trip through resume —
+  the old CSV encoding silently lost them. Frames SQLite refuses fall
+  back to legacy CSV, and pre-SQLite CSV checkpoints still load.
+  `save_dataframe_checkpoint` / `load_dataframe_checkpoint` are exported.
+  (CSV was the original encoding because it is human-readable and needs
+  no dependency; typed, transactional storage won once resume fidelity
+  mattered more than eyeballing raw files.)
 - `tidelock/main.py` (the console-script entry) is now an explicit demo
   pipeline in the new idiom; the stray `hello.py` was removed.
 - Execution is capped at 10,000 node visits to fail fast on cycles.
