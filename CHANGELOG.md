@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Parity features** (see `docs/parity-plan.md`): native provider
+  adapters (`OpenAICompatibleModel`, `AnthropicModel` — stdlib urllib
+  SSE with real token streaming into `ctx.chunk_sink`, tool-call
+  assembly, backoff retries, injectable transport for tests);
+  structured output (`PydanticOutputFormat` / `@agent(structured=...)`
+  / `JsonOutputFormat`) with a generic runner repair loop driven by
+  `max_parse_retries`; MCP tools (`McpToolPack` over stdio, typed
+  `Tool`s generated from advertised schemas); evals harness
+  (`run_evals`/`EvalCase`/`EvalReport` in `tidelock.testing`);
+  observability plugins (`LoggingPlugin`, `OtelPlugin` via the new
+  `tidelock[otel]` extra). Checkpoint storage now packs BaseModel
+  state values (structured outputs) natively.
 - **Text streaming by default**: `@agent` steps without a streaming
   format emit raw text-delta `StepOutputPartial`s (and one final-text
   partial for non-chunking models), so plain-text agents stream and

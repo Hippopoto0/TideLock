@@ -1,5 +1,11 @@
 # Parity plan: Pydantic-AI-class features, TideLock-simple shape
 
+> **Status: implemented** — providers (`tidelock/providers.py`),
+> structured output (`tidelock/formats.py` + runner repair loop),
+> MCP (`tidelock/mcp.py`), evals (`tidelock.testing.run_evals`),
+> observability (`tidelock/observability.py`). The sketches below
+> record the design as built.
+
 Goal: feature-for-feature user-visible parity with frameworks like
 Pydantic AI, achieved with TideLock's existing seams and no new
 abstractions. Rules for every item:
@@ -22,9 +28,16 @@ with an optional `ctx` for streaming — adapters are plain classes:
 
 ```python
 class OpenAICompatibleModel:
-    def __init__(self, model: str, *, base_url="https://api.openai.com/v1",
-                 api_key_env="OPENAI_API_KEY", transport=None,
-                 max_retries=2, temperature=None): ...
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        transport=None,
+        max_retries=2,
+        temperature=None,
+    ): ...
     def __call__(self, messages, tool_schemas=(), ctx=None): ...
 ```
 
@@ -87,9 +100,10 @@ passthrough kwarg on `OpenAICompatibleModel` when wanted). Effort: ~0.5 day.
 ```python
 class McpToolPack(ToolPack):
     def __init__(self, command: list[str], *, env=None, name="mcp"): ...
-    def start(self): ...   # spawn, initialize handshake, tools/list → build Tools
+    def start(self): ...  # spawn, initialize handshake, tools/list → build Tools
     def close(self): ...
-    __enter__/__exit__     # context manager owns the subprocess
+
+    __enter__ / __exit__  # context manager owns the subprocess
 ```
 
 - Stdio transport is line-delimited JSON-RPC: lockstep
@@ -118,10 +132,13 @@ core can add it later). Effort: 1–2 days.
 @dataclass
 class EvalCase:
     name: str
-    inputs: dict            # kwargs to flow.run(...)
+    inputs: dict  # kwargs to flow.run(...)
     expect: dict | Callable  # field → value-or-predicate, or whole-state predicate
 
+
 def run_evals(flow, cases: list[EvalCase], *, runs_dir=None) -> EvalReport: ...
+
+
 # EvalReport: .results, .passed/.failed/.total, .summary(), .assert_all()
 ```
 

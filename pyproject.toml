@@ -29,6 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 a2ui = ["a2ui-agent-sdk>=0.14.1"]
+otel = ["opentelemetry-api"]
 
 [project.urls]
 Homepage = "https://github.com/anomalyco/TideLock"

@@ -333,6 +333,7 @@ def agent(
     stop_when: Any = None,
     a2ui: Any = False,
     output_format: Any = None,
+    structured: Any = None,
 ) -> Callable[[Callable[..., Any]], Node]:
     """Declare a contained agent-loop step. The decorated body is never called.
 
@@ -361,6 +362,12 @@ def agent(
         )
         if output_format is None:
             output_format = _LegacyA2uiFormat(a2ui)
+    if structured is not None:
+        if output_format is not None:
+            raise ValueError("pass only one of structured= and output_format=")
+        from tidelock.formats import PydanticOutputFormat
+
+        output_format = PydanticOutputFormat(structured)
     # Flatten ToolPacks; entries are typed Tools or plain callables.
     tool_list: list[Any] = []
     for entry in tools or ():
@@ -480,36 +487,35 @@ def agent(
                 # No format session: stream raw text deltas by default.
                 return session if session is not None else _TextStreamSession()
 
-            for _round in range(max_steps):
+            async def _call_model_once() -> tuple[Any, Callable[[str], None]]:
                 stream_session = await _open_stream_session()
-
                 _partial_count = [0]
 
-                def _emit_partials(
-                    values: Any, _counter: Any = _partial_count, _ctx: Any = ctx
-                ) -> None:
-                    if _ctx is None:
+                def _emit_partials(values: Any) -> None:
+                    if ctx is None:
                         return
                     for value in values or []:
-                        _counter[0] += 1
-                        _ctx.emit(StepOutputPartial(_ctx.pid, func.__name__, value))
+                        _partial_count[0] += 1
+                        ctx.emit(StepOutputPartial(ctx.pid, func.__name__, value))
 
-                def _on_chunk(delta: str, _session: Any = stream_session) -> None:
-                    if _session is None:
+                def _on_chunk(delta: str) -> None:
+                    if stream_session is None:
                         return
                     with suppress(Exception):
-                        _emit_partials(_session.feed(delta))
+                        _emit_partials(stream_session.feed(delta))
 
-                def _finish_stream(
-                    final: str, _session: Any = stream_session, _counter: Any = _partial_count
-                ) -> None:
-                    if _session is None:
+                def _finish(final: str) -> None:
+                    if stream_session is None:
                         return
                     with suppress(Exception):
-                        _emit_partials(_session.finish())
+                        _emit_partials(stream_session.finish())
                     # Non-chunking models still get one text partial so
                     # transports/clients see uniform streaming feedback.
-                    if isinstance(_session, _TextStreamSession) and _counter[0] == 0 and final:
+                    if (
+                        isinstance(stream_session, _TextStreamSession)
+                        and _partial_count[0] == 0
+                        and final
+                    ):
                         _emit_partials([final])
 
                 _previous_sink = ctx.chunk_sink if ctx is not None else None
@@ -527,6 +533,10 @@ def agent(
                 finally:
                     if ctx is not None:
                         ctx.chunk_sink = _previous_sink
+                return response, _finish
+
+            for _round in range(max_steps):
+                response, _finish_stream = await _call_model_once()
                 if isinstance(response, str):
                     _finish_stream(response)
                     final_text = response
@@ -641,15 +651,46 @@ def agent(
                     "state field) to store its result"
                 )
             if output_format is not None:
-                try:
-                    output_value: Any = output_format.parse(final_text, ctx)
-                    if inspect.isawaitable(output_value):
-                        output_value = await output_value
-                except Exception as exc:
-                    raise AgentError(
-                        f"agent '{func.__name__}' produced invalid output via "
-                        f"output_format {type(output_format).__name__}: {exc}"
-                    ) from exc
+                # Repair loop: formats may declare max_parse_retries; on
+                # parse failure, re-prompt with the error and retry.
+                max_retries = int(getattr(output_format, "max_parse_retries", 0) or 0)
+                attempts = 0
+                while True:
+                    try:
+                        output_value: Any = output_format.parse(final_text, ctx)
+                        if inspect.isawaitable(output_value):
+                            output_value = await output_value
+                        break
+                    except Exception as exc:
+                        if attempts >= max_retries:
+                            raise AgentError(
+                                f"agent '{func.__name__}' produced invalid output via "
+                                f"output_format {type(output_format).__name__}: {exc}"
+                            ) from exc
+                        attempts += 1
+                        messages.append({"role": "assistant", "content": final_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Your previous output was invalid: {exc}. "
+                                    "Respond with ONLY corrected output."
+                                ),
+                            }
+                        )
+                        repair_response, _repair_finish = await _call_model_once()
+                        if isinstance(repair_response, str):
+                            new_text = repair_response
+                        elif isinstance(repair_response, dict) and not repair_response.get(
+                            "tool_calls"
+                        ):
+                            new_text = str(repair_response.get("content") or "")
+                        else:
+                            raise AgentError(
+                                f"agent '{func.__name__}' repair response was not final text"
+                            ) from exc
+                        _repair_finish(new_text)
+                        final_text = new_text
             else:
                 output_value = final_text
             setattr(shared, target, output_value)

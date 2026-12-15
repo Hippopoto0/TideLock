@@ -8,13 +8,24 @@ temporary directory for hermetic pipeline tests.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from tidelock.events import Event
 from tidelock.memory import InMemoryMemory, SqliteMemory
 from tidelock.plugins import Plugin
+from tidelock.store import RunStore
 
-__all__ = ["FakeModel", "InMemoryMemory", "RecordingPlugin", "SqliteMemory"]
+__all__ = [
+    "EvalCase",
+    "EvalReport",
+    "EvalResult",
+    "FakeModel",
+    "InMemoryMemory",
+    "RecordingPlugin",
+    "SqliteMemory",
+    "run_evals",
+]
 
 
 class FakeModel:
@@ -81,3 +92,135 @@ class RecordingPlugin(Plugin):
 
     def on_event(self, _ctx: Any, event: Event) -> None:
         self.events.append(event)
+
+
+@dataclass
+class EvalCase:
+    """One eval case: kwargs for `flow.run(...)` plus expectations.
+
+    `expect` is either a dict of state-field → expected value (or a
+    predicate `value -> bool | str`), or a whole-state predicate
+    `state -> bool | str` (return a string to describe the failure).
+    """
+
+    name: str
+    inputs: dict[str, Any]
+    expect: Any
+
+
+@dataclass
+class EvalResult:
+    name: str
+    passed: bool
+    run_id: str | None = None
+    failures: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EvalReport:
+    results: list[EvalResult]
+
+    @property
+    def total(self) -> int:
+        return len(self.results)
+
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for r in self.results if r.passed)
+
+    @property
+    def failed_count(self) -> int:
+        return self.total - self.passed_count
+
+    @property
+    def passed(self) -> bool:
+        return self.failed_count == 0
+
+    def summary(self) -> str:
+        lines = []
+        for r in self.results:
+            if r.passed:
+                lines.append(f"PASS {r.name}")
+            else:
+                lines.append(f"FAIL {r.name}: " + "; ".join(r.failures))
+        lines.append(f"{self.passed_count}/{self.total} passed")
+        return "\n".join(lines)
+
+    def assert_all(self) -> EvalReport:
+        """Raise AssertionError with the failure summary unless all pass."""
+        if not self.passed:
+            raise AssertionError(self.summary())
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "total": self.total,
+            "results": [
+                {
+                    "name": r.name,
+                    "passed": r.passed,
+                    "run_id": r.run_id,
+                    "failures": list(r.failures),
+                }
+                for r in self.results
+            ],
+        }
+
+
+def _check_expectation(failures: list[str], label: str, expected: Any, actual: Any) -> None:
+    if callable(expected):
+        verdict = expected(actual)
+        if verdict is not True:
+            detail = verdict if isinstance(verdict, str) else f"predicate failed (got {actual!r})"
+            failures.append(f"{label}: {detail}")
+    elif actual != expected:
+        failures.append(f"{label}: expected {expected!r}, got {actual!r}")
+
+
+def run_evals(flow: Any, cases: list[EvalCase], *, runs_dir: Any = None) -> EvalReport:
+    """Run `flow` once per case and check state expectations.
+
+    With `runs_dir`, eval runs use a temporary `RunStore` there
+    (the flow's own store is restored afterwards) so evals stay
+    hermetic. A case whose run raises/fails is reported as a failure,
+    never propagated.
+    """
+    previous_store = flow.store
+    if runs_dir is not None:
+        flow.store = RunStore(str(runs_dir))
+    results: list[EvalResult] = []
+    try:
+        for case in cases:
+            failures: list[str] = []
+            run_id: str | None = None
+            try:
+                result = flow.run(**case.inputs)
+                run_id = getattr(result, "pid", None)
+                if getattr(result, "status", None) != "completed":
+                    failures.append(f"run status: expected 'completed', got {result.status!r}")
+                else:
+                    state = result.state
+                    if callable(case.expect):
+                        verdict = case.expect(state)
+                        if verdict is not True:
+                            failures.append(
+                                verdict if isinstance(verdict, str) else "state predicate failed"
+                            )
+                    else:
+                        for field_name, expected in dict(case.expect).items():
+                            _check_expectation(
+                                failures,
+                                f"field {field_name!r}",
+                                expected,
+                                getattr(state, field_name, None),
+                            )
+            except Exception as exc:
+                failures.append(f"raised {type(exc).__name__}: {exc}")
+            results.append(
+                EvalResult(name=case.name, passed=not failures, run_id=run_id, failures=failures)
+            )
+    finally:
+        if runs_dir is not None:
+            flow.store = previous_store
+    return EvalReport(results=results)

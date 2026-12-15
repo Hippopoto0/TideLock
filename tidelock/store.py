@@ -50,6 +50,19 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
         raise
 
 
+def _packable(value: Any) -> Any:
+    """Normalize a value for msgpack: BaseModels become JSON-mode dicts
+    (recursing into containers), everything else passes through. This
+    lets structured-output model instances live in state fields."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return {k: _packable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_packable(v) for v in value]
+    return value
+
+
 def _new_pid() -> str:
     """Timestamp PID with microsecond suffix so same-second runs never collide."""
     return f"run_{datetime.now().strftime('%Y%m%d_%H%M%S%f')}"
@@ -368,7 +381,7 @@ class RunStore:
             else:
                 _atomic_write_bytes(
                     os.path.join(node_dir, f"{key}.msgpack"),
-                    msgpack.packb(value, use_bin_type=True),
+                    msgpack.packb(_packable(value), use_bin_type=True),
                 )
 
     def save_node_checkpoint(
@@ -575,6 +588,7 @@ class RunStore:
             value = getattr(shared, field_name)
             if value is None or isinstance(value, pd.DataFrame):
                 continue
+            value = _packable(value)
             try:
                 msgpack.packb(value, use_bin_type=True)
             except Exception:
@@ -597,7 +611,7 @@ class RunStore:
 
     def put_map_item(self, pid: str, node_name: str, key: str, result: Any) -> None:
         """Checkpoint one map() item result. Raises if *result* is not msgpack-able."""
-        payload = msgpack.packb([key, result], use_bin_type=True)
+        payload = msgpack.packb([key, _packable(result)], use_bin_type=True)
         _atomic_write_bytes(self._map_item_path(pid, node_name, key), payload)
 
     def _plugin_journal_path(self, pid: str, namespace: str, key: str) -> str:
@@ -617,5 +631,5 @@ class RunStore:
         """Journal one msgpack-able plugin value under a run (fork copies it)."""
         _atomic_write_bytes(
             self._plugin_journal_path(pid, namespace, key),
-            msgpack.packb(value, use_bin_type=True),
+            msgpack.packb(_packable(value), use_bin_type=True),
         )

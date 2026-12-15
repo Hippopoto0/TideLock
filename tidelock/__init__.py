@@ -29,6 +29,7 @@ from tidelock.events import (
     ToolResult,
 )
 from tidelock.execution import Flow, Run, get_run, list_runs
+from tidelock.formats import JsonOutputFormat, PydanticOutputFormat, StructuredOutputError
 from tidelock.graph import (
     ConditionalBranch,
     Edge,
@@ -40,7 +41,9 @@ from tidelock.graph import (
     map,
     split,
 )
+from tidelock.mcp import McpToolPack
 from tidelock.memory import InMemoryMemory, Memory, SqliteMemory
+from tidelock.observability import LoggingPlugin, OtelPlugin
 from tidelock.plugins import (
     AgentModel,
     MemoryRecord,
@@ -50,6 +53,7 @@ from tidelock.plugins import (
     available_plugins,
     discover_plugins,
 )
+from tidelock.providers import AnthropicModel, OpenAICompatibleModel
 from tidelock.runtime import ExecutionContext, current_cost, record_cost
 from tidelock.state import FieldRef, PipelineState
 from tidelock.steps import (
@@ -147,5 +151,13 @@ __all__ = [
     "A2uiOutputFormat",
     "CapabilityRegistry",
     "OutputFormat",
+    "PydanticOutputFormat",
+    "JsonOutputFormat",
+    "StructuredOutputError",
+    "LoggingPlugin",
+    "OtelPlugin",
+    "OpenAICompatibleModel",
+    "AnthropicModel",
+    "McpToolPack",
     "a2ui_agent",
 ]

@@ -260,6 +260,72 @@ argument is deprecated (warns, then behaves identically via a registry
 lookup) and will be removed in a future release — the framework core
 deliberately does not know the name “a2ui”.
 
+## Provider adapters (`tidelock.providers`)
+
+Native `AgentModel` adapters with real token streaming into
+`ctx.chunk_sink`, stdlib-only (urllib SSE), no network in tests
+(injectable `transport` replays recorded fixtures):
+
+```python
+from tidelock.providers import AnthropicModel, OpenAICompatibleModel
+
+model = OpenAICompatibleModel(
+    "gpt-5", base_url="https://api.openai.com/v1"
+)  # key from OPENAI_API_KEY
+model = AnthropicModel("claude-sonnet-4-5")  # key from ANTHROPIC_API_KEY
+```
+
+Any OpenAI-compatible endpoint works via `base_url` (OpenRouter,
+Ollama, vLLM…). Retries with backoff on 429/5xx before any tokens
+stream; tool calls and usage are assembled into the runner's
+dict contract.
+
+## Structured output (`tidelock.formats`)
+
+```python
+from pydantic import BaseModel
+
+
+class Answer(BaseModel):
+    name: str
+    count: int
+
+
+@agent(
+    model=..., into=State.answer, structured=Answer
+)  # or output_format=PydanticOutputFormat(Answer)
+def answerer(s): ...
+```
+
+The schema goes into the prompt; the stored value is the validated
+model instance. Parse failures enter the runner's repair loop when
+the format declares `max_parse_retries` (default 2): the model is
+re-prompted with the validation error and asked for corrected
+output only. `JsonOutputFormat` does the same for raw JSON values.
+
+## MCP tools (`tidelock.mcp`)
+
+`McpToolPack(["python", "my_server.py"])` spawns an MCP server over
+stdio, handshakes, and wraps each advertised tool as a typed
+`Tool` (input model derived from its JSON schema). Explicit
+lifecycle — start before decorating:
+
+```python
+with McpToolPack(["python", "my_server.py"]) as pack:
+
+    @agent(model=..., tools=[pack], into=...)
+    def worker(s): ...
+```
+
+## Evals and observability
+
+`tidelock.testing.run_evals(flow, [EvalCase(...)])` runs a Flow per
+case and checks state-field expectations (values or predicates),
+returning an `EvalReport` with readable diffs and `assert_all()`
+for unittest/pytest. `tidelock.observability.LoggingPlugin` emits
+one-line JSON logs per event; `OtelPlugin` (extra: `tidelock[otel]`)
+maps hooks/events to run→step→tool OpenTelemetry spans.
+
 ## Versioning
 
 - `api_version = 1` is the current plugin API. `Flow.use` rejects other
