@@ -341,6 +341,7 @@ checkpoint you can resume with a larger `--budget`.
 | `examples/a2ui_chat/` | A2UI plugin demo: agent emits generative UI to a React chat app (shadcn, green theme); button actions resume the run via fork+edit. See its README |
 | `examples/split_pipeline.py` | Concurrent `split()` branches, retries, partial-failure resume |
 | `examples/sales_pipeline.py` | DataFrame pipeline, contracts, TUI inspection |
+| `examples/financial_accuracy.py` | Deterministic statement verification: footing, balance identity, roll-forwards, chevron (`›`/`»`) annotations on breaks |
 
 ```bash
 uv run python examples/quickstart.py run
