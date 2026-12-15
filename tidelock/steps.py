@@ -286,6 +286,7 @@ def agent(
     requires: Any = (),
     memory: Any = None,
     stop_when: Any = None,
+    a2ui: Any = False,
 ) -> Callable[[Callable[..., Any]], Node]:
     """Declare a contained agent-loop step. The decorated body is never called.
 
@@ -393,6 +394,19 @@ def agent(
                     messages.append(
                         {"role": "system", "content": f"Relevant memory:\n{context_text}"}
                     )
+            a2ui_plugin: Any = None
+            a2ui_capabilities: Any = None
+            if a2ui:
+                if ctx is None:
+                    raise AgentError(
+                        f"agent '{func.__name__}' a2ui=True needs a Flow-registered A2uiPlugin"
+                    )
+                a2ui_plugin = ctx.plugin("a2ui") if a2ui is True else a2ui
+                a2ui_capabilities = getattr(shared, "a2ui_capabilities", None)
+                system_prompt = (
+                    system_prompt + "\n\n" + a2ui_plugin.prompt_snippet(a2ui_capabilities)
+                )
+                messages[0] = {"role": "system", "content": system_prompt}
             successful_tools: set[str] = set()
             final_text = ""
             for _round in range(max_steps):
@@ -492,7 +506,7 @@ def agent(
                 raise AgentError(
                     f"agent '{func.__name__}' exceeded max_steps={max_steps} tool rounds"
                 )
-            if memory_obj is not None and ctx is not None and final_text:
+            if memory_obj is not None and ctx is not None and final_text and not a2ui_plugin:
                 await remember_journaled(
                     ctx,
                     memory_obj,
@@ -510,7 +524,16 @@ def agent(
                     f"agent '{func.__name__}' needs into=<field> (or an 'agent_output' "
                     "state field) to store its result"
                 )
-            setattr(shared, target, final_text)
+            if a2ui_plugin is not None:
+                try:
+                    output_value: Any = a2ui_plugin.parse(final_text, a2ui_capabilities)
+                except Exception as exc:
+                    raise AgentError(
+                        f"agent '{func.__name__}' produced invalid A2UI output: {exc}"
+                    ) from exc
+            else:
+                output_value = final_text
+            setattr(shared, target, output_value)
 
         runner.__name__ = func.__name__
         return Node(
@@ -525,6 +548,7 @@ def agent(
                 "tools": tool_list,
                 "max_steps": max_steps,
                 "into": into_name,
+                "a2ui": bool(a2ui),
             },
         )
 

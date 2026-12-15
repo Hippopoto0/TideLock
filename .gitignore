@@ -7,3 +7,5 @@ examples/logs/
 
 .venv/
 dist/
+node_modules/
+*.tsbuildinfo

@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **A2UI plugin** (`tidelock[a2ui]` extra): `@agent(..., a2ui=True)`
+  appends the negotiated catalog prompt snippet and parses model output
+  into catalog-validated wire messages stored in the step's `into`
+  field; `A2uiBuilder` + component helpers for deterministic messages.
+  Processor surface state is carried across `parse()` calls so
+  update-only turns validate. Demo: `examples/a2ui_chat/` (React +
+  shadcn chat app; button actions resume runs via fork+edit).
 - **Plugin system.** Explicit `.use(plugin)` / `plugins=[...]` registration
   with name + `api_version` validation; lifecycle hooks and an event bus
   (`RunStarted`, `StepCompleted`, `ToolCalled`, … in `tidelock.events`)

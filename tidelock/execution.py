@@ -237,7 +237,9 @@ class Flow:
         (and the default is empty) is the wiring rejected, at graph
         construction time rather than mid-run.
         """
-        requiring = [n for n in self.nodes if n.requires]
+        # The start node's requires are entry contracts (supplied via
+        # run(initial_state=...)), enforced at runtime — not wiring.
+        requiring = [n for n in self.nodes if n.requires and n is not self.start]
         if not requiring:
             return
         try:

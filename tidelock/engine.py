@@ -13,6 +13,15 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from tidelock.a2ui import (
+    A2uiBuilder,
+    A2uiPlugin,
+    button_component,
+    card,
+    column,
+    path_text_component,
+    text_component,
+)
 from tidelock.display import _short_repr
 from tidelock.display import diff_runs as _diff_runs_impl
 from tidelock.display import show_run as _show_run_impl
@@ -313,4 +322,11 @@ __all__ = [
     "has_successful_tool_call",
     "step_count_is",
     "tool",
+    "A2uiBuilder",
+    "A2uiPlugin",
+    "button_component",
+    "card",
+    "column",
+    "path_text_component",
+    "text_component",
 ]

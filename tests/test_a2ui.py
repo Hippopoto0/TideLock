@@ -1,0 +1,120 @@
+"""Tests for the optional A2UI plugin (skipped without the SDK installed)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+
+import tidelock.execution as exe
+from tidelock import (
+    Flow,
+    PipelineState,
+    agent,
+    button_component,
+    card,
+    column,
+    path_text_component,
+    step,
+)
+
+HAS_A2UI = importlib.util.find_spec("a2ui") is not None
+
+
+class State(PipelineState):
+    prompt_text: str = ""
+    ui_messages: list[dict]
+    answer_text: str = ""
+
+
+def sample_messages(plugin, surface_id: str = "main") -> list[dict]:
+    builder = plugin.builder(surface_id)
+    builder.create_surface().update_components(
+        [
+            column("root", ["card1"]),
+            card("card1", "inner"),
+            column("inner", ["title", "confirmBtn"]),
+            path_text_component("title", "/title"),
+            *button_component("confirmBtn", "btnLabel", "Confirm", "confirm", {"choice": "x"}),
+        ]
+    ).update_data_model({"title": "Kyoto morning"})
+    return builder.validated(plugin)
+
+
+@unittest.skipUnless(HAS_A2UI, "a2ui-agent-sdk not installed (pip install 'tidelock[a2ui]')")
+class TestA2uiPlugin(unittest.TestCase):
+    def setUp(self) -> None:
+        from tidelock.a2ui import A2uiPlugin
+
+        self.plugin = A2uiPlugin()
+        self._tmp = tempfile.mkdtemp()
+        self._old = exe.DEFAULT_RUNS_DIR
+        exe.DEFAULT_RUNS_DIR = self._tmp
+
+    def tearDown(self) -> None:
+        exe.DEFAULT_RUNS_DIR = self._old
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_builder_validates_against_catalog(self) -> None:
+        messages = sample_messages(self.plugin)
+        self.assertEqual([m["version"] for m in messages], ["1.0"] * 3)
+        self.assertEqual(messages[0]["createSurface"]["surfaceId"], "main")
+
+    def test_update_only_messages_validate_after_create(self) -> None:
+        # Regression: a second parse() emitting only updates (no
+        # createSurface) must validate against the carried surface state.
+        sample_messages(self.plugin)
+        builder = self.plugin.builder("main")
+        builder.update_components(
+            [
+                column("root", ["card1"]),
+                card("card1", "inner"),
+                column("inner", ["title"]),
+                path_text_component("title", "/title"),
+            ]
+        ).update_data_model({"title": "Updated title"})
+        messages = builder.validated(self.plugin)
+        self.assertEqual(len(messages), 2)
+
+    def test_agent_a2ui_flow(self) -> None:
+        plugin = self.plugin
+        expected = sample_messages(plugin)
+        wire_text = "\n".join(f"<a2ui-json>\n{json.dumps(m)}\n</a2ui-json>" for m in expected)
+
+        def fake_model(messages, tool_schemas):
+            return wire_text
+
+        @agent(model=fake_model, into=State.ui_messages, a2ui=True, requires=[State.prompt_text])
+        def render(s: State):
+            """Plan {s.prompt_text} as an interactive card."""
+            ...
+
+        @step(requires=[State.ui_messages], writes=[State.answer_text])
+        def polish(s: State):
+            s.answer_text = "rendered"
+
+        result = Flow(render >> polish, plugins=[plugin]).run(prompt_text="Kyoto morning")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.state.ui_messages), 3)
+        self.assertEqual(result.state.answer_text, "rendered")
+
+    def test_invalid_a2ui_output_fails_step(self) -> None:
+        def bad_model(messages, tool_schemas):
+            return (
+                '<a2ui-json>\n{"version": "1.0", "createSurface": {"surfaceId": 1}}\n</a2ui-json>'
+            )
+
+        @agent(model=bad_model, into=State.ui_messages, a2ui=True, requires=[State.prompt_text])
+        def render(s: State):
+            """Plan {s.prompt_text}."""
+            ...
+
+        result = Flow(render, plugins=[self.plugin]).run(prompt_text="x")
+        self.assertEqual(result.status, "failed")
+        self.assertIn("invalid A2UI", str(result.error))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,14 @@
 """TideLock: zero-infrastructure workflow orchestration with checkpointing."""
 
+from tidelock.a2ui import (
+    A2uiBuilder,
+    A2uiPlugin,
+    button_component,
+    card,
+    column,
+    path_text_component,
+    text_component,
+)
 from tidelock.cli import cli, start_flow
 from tidelock.display import diff_runs, show_run
 from tidelock.editing import edit_checkpoint_state
@@ -114,4 +123,11 @@ __all__ = [
     "has_successful_tool_call",
     "step_count_is",
     "tool",
+    "A2uiBuilder",
+    "A2uiPlugin",
+    "button_component",
+    "card",
+    "column",
+    "path_text_component",
+    "text_component",
 ]

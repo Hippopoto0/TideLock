@@ -338,6 +338,7 @@ checkpoint you can resume with a larger `--budget`.
 | `examples/failure_and_resume.py` | Crash → `show` → `resume last-failed` (or `--edit`); `cache=True` replay |
 | `examples/agent_research.py` | Flagship: `map()` per-item resume, `@agent` loop, contracts, `approve()`, budgets (offline fake model) |
 | `examples/plugin_memory.py` | `SqliteMemory` plugin: agent recall/remember across runs, run journalling |
+| `examples/a2ui_chat/` | A2UI plugin demo: agent emits generative UI to a React chat app (shadcn, green theme); button actions resume the run via fork+edit. See its README |
 | `examples/split_pipeline.py` | Concurrent `split()` branches, retries, partial-failure resume |
 | `examples/sales_pipeline.py` | DataFrame pipeline, contracts, TUI inspection |
 

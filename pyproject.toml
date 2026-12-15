@@ -27,6 +27,9 @@ dependencies = [
     "typer>=0.25.1",
 ]
 
+[project.optional-dependencies]
+a2ui = ["a2ui-agent-sdk>=0.14.1"]
+
 [project.urls]
 Homepage = "https://github.com/anomalyco/TideLock"
 Repository = "https://github.com/anomalyco/TideLock"
