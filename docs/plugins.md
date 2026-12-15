@@ -243,7 +243,8 @@ partial is emitted as a `StepOutputPartial` plugin event as it
 arrives. The final `parse()` of the complete text stays
 authoritative — partials are for live rendering (e.g. transports
 forwarding them over SSE). Tool-call rounds discard the session;
-only the final response finishes it.
+only the final response finishes it. `tidelock.testing.FakeModel`
+with `chunks=[...]` streams scripted responses for testing formats.
 
 **A2UI specifically** ships in `tidelock.a2ui` (extra: `tidelock[a2ui]`):
 `A2uiOutputFormat(plugin)` adapts `A2uiPlugin`, and the plugin-owned

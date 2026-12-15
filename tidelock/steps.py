@@ -444,20 +444,29 @@ def agent(
                     messages[0] = {"role": "system", "content": system_prompt}
             successful_tools: set[str] = set()
             final_text = ""
+            # Streaming seam: formats may open an incremental parser;
+            # models that accept `ctx` receive text deltas via
+            # ctx.chunk_sink and partials surface as events.
+            try:
+                _model_params = inspect.signature(model).parameters
+            except (TypeError, ValueError):
+                _model_params = {}
+
+            async def _open_stream_session() -> Any:
+                if ctx is None or output_format is None:
+                    return None
+                open_stream = getattr(output_format, "open_stream", None)
+                if not callable(open_stream):
+                    return None
+                with suppress(Exception):
+                    session = open_stream(ctx)
+                    if inspect.isawaitable(session):
+                        session = await session
+                    return session
+                return None
+
             for _round in range(max_steps):
-                # Streaming seam: formats may open an incremental parser;
-                # models that accept `ctx` receive text deltas via
-                # ctx.chunk_sink and partials surface as events.
-                stream_session = None
-                if ctx is not None and output_format is not None:
-                    _open_stream = getattr(output_format, "open_stream", None)
-                    if callable(_open_stream):
-                        try:
-                            stream_session = _open_stream(ctx)
-                        except Exception:
-                            stream_session = None
-                        if inspect.isawaitable(stream_session):
-                            stream_session = await stream_session
+                stream_session = await _open_stream_session()
 
                 def _emit_partials(values: Any) -> None:
                     if ctx is None:
@@ -481,10 +490,6 @@ def agent(
                 if ctx is not None and stream_session is not None:
                     ctx.chunk_sink = _on_chunk
                 try:
-                    try:
-                        _model_params = inspect.signature(model).parameters
-                    except (TypeError, ValueError):
-                        _model_params = {}
                     if ctx is not None and "ctx" in _model_params:
                         response = model(messages, schemas, ctx=ctx)
                     elif "on_chunk" in _model_params:

@@ -9,6 +9,7 @@ helpers can find the active context from inside user steps.
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +36,7 @@ class ExecutionContext:
     capabilities: CapabilityRegistry | None = None
     # Set by the @agent runner while a streamed model call is in flight;
     # models accepting `ctx` may call it with each text delta.
-    chunk_sink: Any = None
+    chunk_sink: Callable[[str], None] | None = None
 
     def resolve(self, kind: Any, name: str) -> Any:
         """Resolve a registered capability by (kind, name) — see CapabilityRegistry."""

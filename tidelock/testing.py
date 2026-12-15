@@ -22,21 +22,36 @@ class FakeModel:
 
     Responses are strings or ``{"content": ..., "tool_calls": [...],
     "usage": {...}}`` dicts. With `cycle=True` the queue restarts when
-    exhausted (handy for loop-cap tests).
+    exhausted (handy for loop-cap tests). With `chunks=[...]`,
+    string responses are streamed through `ctx.chunk_sink` before
+    returning (exercises `StepOutputPartial` plumbing).
     """
 
-    def __init__(self, responses: list[Any], *, cycle: bool = False) -> None:
+    def __init__(
+        self, responses: list[Any], *, cycle: bool = False, chunks: list[str] | None = None
+    ) -> None:
         self._responses = list(responses)
         self._cycle = cycle
+        self._chunks = chunks
         self.calls: list[dict[str, Any]] = []
 
-    def __call__(self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]]) -> Any:
+    def __call__(
+        self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]], ctx: Any = None
+    ) -> Any:
         self.calls.append({"messages": list(messages), "tool_schemas": list(tool_schemas)})
         if not self._responses:
             raise AssertionError("FakeModel received more calls than scripted responses")
         response = self._responses.pop(0)
         if self._cycle:
             self._responses.append(response)
+        if (
+            self._chunks is not None
+            and isinstance(response, str)
+            and ctx is not None
+            and getattr(ctx, "chunk_sink", None) is not None
+        ):
+            for chunk in self._chunks:
+                ctx.chunk_sink(chunk)
         return response
 
 

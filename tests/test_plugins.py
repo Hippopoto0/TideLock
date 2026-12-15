@@ -316,14 +316,11 @@ class TestOutputFormatAndRegistry(PluginTestCase):
             def open_stream(self, ctx):
                 return ChunkSession()
 
-        class ChunkyModel:
-            def __call__(self, messages, schemas, ctx=None):
-                assert ctx is not None and ctx.chunk_sink is not None
-                ctx.chunk_sink("ab")
-                ctx.chunk_sink("cd")
-                return "abcd"
-
-        @agent(model=ChunkyModel(), into=State.brief, output_format=ChunkFormat())
+        @agent(
+            model=FakeModel(["abcd"], chunks=["ab", "cd"]),
+            into=State.brief,
+            output_format=ChunkFormat(),
+        )
         def streamer(s: State):
             """Stream."""
             ...

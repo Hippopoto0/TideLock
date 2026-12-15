@@ -153,6 +153,34 @@ class A2uiPlugin(Plugin):
         """A fresh request processor negotiated against client capabilities."""
         return self._generator.create_processor(capabilities or self.capabilities())
 
+    def _processor_for_surface(
+        self, capabilities: dict[str, Any], surface_id: str | None, *, force_fresh: bool
+    ) -> tuple[Any, Any]:
+        """(processor, state) for a surface: carried state when tracked and
+        not being re-created, otherwise a fresh renderer state."""
+        if surface_id is not None and surface_id in self._states and not force_fresh:
+            state = self._states[surface_id]
+            return self._generator.create_processor(capabilities, state=state), state
+        state = self._generator.create_processor(capabilities).create_state()
+        return self._generator.create_processor(capabilities, state=state), state
+
+    @staticmethod
+    def _surface_ids_of(messages: list[dict[str, Any]]) -> set[str]:
+        surface_ids: set[str] = set()
+        for message in messages:
+            for key in ("createSurface", "updateComponents", "updateDataModel", "deleteSurface"):
+                section = message.get(key) or {}
+                surface_id = section.get("surfaceId") if isinstance(section, dict) else None
+                if surface_id:
+                    surface_ids.add(str(surface_id))
+        return surface_ids
+
+    def _register_state(self, messages: list[dict[str, Any]], state: Any) -> set[str]:
+        surface_ids = self._surface_ids_of(messages)
+        for surface_id in surface_ids:
+            self._states[surface_id] = state
+        return surface_ids
+
     def parse(self, text: str, capabilities: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """Parse + validate model A2UI output into wire-message dicts.
 
@@ -164,24 +192,20 @@ class A2uiPlugin(Plugin):
             re.findall(r'"createSurface"\s*:\s*\{[^}]*"surfaceId"\s*:\s*"([^"]+)"', text)
         )
         caps = capabilities or self.capabilities()
-        state = self._states.get(surface_ids[0]) if surface_ids else None
-        if state is None or creating.intersection(self._states):
-            # Fresh state, or a re-create of a tracked surface (mirrors the
-            # client's delete-then-create handling of duplicate surfaces).
-            state = self._generator.create_processor(caps).create_state()
-        processor = self._generator.create_processor(caps, state=state)
+        # Fresh state for a re-create of a tracked surface (mirrors the
+        # client's delete-then-create handling of duplicate surfaces).
+        processor, state = self._processor_for_surface(
+            caps,
+            surface_ids[0] if surface_ids else None,
+            force_fresh=bool(creating.intersection(self._states)),
+        )
         parts = processor.parse_response(text)
         messages: list[dict[str, Any]] = []
         for part in parts:
             payload = getattr(part, "a2ui", None)
             if payload is not None:
                 messages.extend(self._to_message_dicts(payload))
-        for message in messages:
-            for key in ("createSurface", "updateComponents", "updateDataModel", "deleteSurface"):
-                section = message.get(key) or {}
-                surface_id = section.get("surfaceId") if isinstance(section, dict) else None
-                if surface_id:
-                    self._states[str(surface_id)] = state
+        self._register_state(messages, state)
         return messages
 
     def builder(self, surface_id: str) -> A2uiBuilder:
@@ -249,13 +273,9 @@ class _A2uiStreamSession:
             return
         surface_id = match.group(1)
         creating = '"createSurface"' in self._buffer
-        caps = self._capabilities
-        if surface_id in self._plugin._states and not creating:
-            self._state = self._plugin._states[surface_id]
-            processor = self._plugin._generator.create_processor(caps, state=self._state)
-        else:
-            self._state = self._plugin._generator.create_processor(caps).create_state()
-            processor = self._plugin._generator.create_processor(caps, state=self._state)
+        processor, self._state = self._plugin._processor_for_surface(
+            self._capabilities, surface_id, force_fresh=creating
+        )
         self._stream = processor.open_stream(state=self._state)
         self._surface_ids.add(surface_id)
 
@@ -265,11 +285,7 @@ class _A2uiStreamSession:
             payload = getattr(part, "a2ui", None)
             if payload is not None:
                 messages.extend(self._plugin._to_message_dicts(payload))
-        for message in messages:
-            for key in ("createSurface", "updateComponents", "updateDataModel", "deleteSurface"):
-                section = message.get(key) or {}
-                if isinstance(section, dict) and section.get("surfaceId"):
-                    self._surface_ids.add(str(section["surfaceId"]))
+        self._surface_ids.update(self._plugin._surface_ids_of(messages))
         return messages
 
     def feed(self, chunk: str) -> list[list[dict[str, Any]]]:

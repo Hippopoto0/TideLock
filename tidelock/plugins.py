@@ -11,6 +11,7 @@ registration stays explicit.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -88,12 +89,12 @@ class OutputFormat(Protocol):
 class StreamParser(Protocol):
     """Incremental parser over one in-progress model response."""
 
-    def feed(self, chunk: str) -> Any:
-        """Consume one text delta; yield/return partial values (maybe [])."""
+    def feed(self, chunk: str) -> Iterable[Any]:
+        """Consume one text delta; return partial values (maybe empty)."""
         ...
 
-    def finish(self) -> Any:
-        """Flush held-back partials at end of response (maybe [])."""
+    def finish(self) -> Iterable[Any]:
+        """Flush held-back partials at end of response (maybe empty)."""
         ...
 
 
