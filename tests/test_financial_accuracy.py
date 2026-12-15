@@ -136,9 +136,10 @@ class TestPdfExtraction(unittest.TestCase):
             self.assertTrue(out.exists())
             annotated = pymupdf.open(out)
             text = "\n".join(pg.get_text() for pg in annotated)
-            self.assertIn(">>", text)  # vertical footing break on Total assets
-            self.assertIn("<", text)  # horizontal identity on the same row
             self.assertIn("vertical cast", text)  # legend on page 1
+            drawings = [d for pg in annotated for d in pg.get_drawings()]
+            blue = [d for d in drawings if d.get("color") and round(d["color"][2], 2) > 0.9]
+            self.assertTrue(blue, "expected blue vector chevrons in annotated PDF")
 
 
 if __name__ == "__main__":

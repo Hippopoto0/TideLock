@@ -616,7 +616,8 @@ def mark_pdf(s: State) -> None:
 
     Left margin `>` = vertical cast (column footing) on that line;
     right margin `<` = horizontal cast / roll-forward agreement.
-    Doubling (`>>` / `<<`) marks a break. A line can carry both —
+    Chevron are drawn as vector strokes (blue), not text glyphs.
+    Doubling marks a break. A line can carry both —
     e.g. Total assets has a footing (vertical) and the balance
     identity (horizontal) on the same row. No-op without a PDF.
     """
@@ -629,6 +630,22 @@ def mark_pdf(s: State) -> None:
     src = Path(s.pdf_path)
     out = src.with_name(f"{src.stem}.annotated.pdf")
     doc = pymupdf.open(src)
+
+    def draw_chevron(page: Any, x: float, y: float, *, right: bool, double: bool) -> None:
+        # Vector chevron (viewer-proof, unlike a text glyph): two strokes
+        # forming > (vertical cast) or < (horizontal cast).
+        shape = page.new_shape()
+        count = 2 if double else 1
+        for i in range(count):
+            ox = x + i * 9
+            if right:
+                pts = [(ox, y - 7), (ox + 10, y), (ox, y + 7)]
+            else:
+                pts = [(ox + 10, y - 7), (ox, y), (ox + 10, y + 7)]
+            shape.draw_polyline(pts)
+            shape.finish(color=BLUE, width=2.4, closePath=False)
+        shape.commit()
+
     seen: set[tuple[Any, ...]] = set()
     for result in s.results:
         loc = s.locations.get(f"{result['statement']}|{result['target']}")
@@ -636,24 +653,32 @@ def mark_pdf(s: State) -> None:
             continue
         page = doc[int(loc["page"])]
         y = float(loc["y"]) * page.rect.height
-        if result.get("kind") == "horizontal":
-            marker = "<<" if not result["ok"] else "<"
+        horizontal = result.get("kind") == "horizontal"
+        if horizontal:
             # x_end is the amount box *center*; step past its right edge.
-            x = min((float(loc["x_end"]) + 0.055) * page.rect.width, page.rect.width - 18)
+            x = min((float(loc["x_end"]) + 0.055) * page.rect.width, page.rect.width - 30)
         else:
-            marker = ">>" if not result["ok"] else ">"
-            x = 14.0
-        key = (int(loc["page"]), round(y), marker)
+            x = 16.0
+        key = (int(loc["page"]), round(y), horizontal, bool(result["ok"]))
         if key in seen:
             continue
         seen.add(key)
-        page.insert_text((x, y + 4), marker, fontname="hebo", fontsize=13, color=BLUE)
+        draw_chevron(page, x, y, right=not horizontal, double=not result["ok"])
     first = doc[0]
+    draw_chevron(first, 36, first.rect.height - 22, right=True, double=False)
+    draw_chevron(first, 170, first.rect.height - 22, right=False, double=False)
     first.insert_text(
-        (36, first.rect.height - 18),
-        ">  vertical cast (footing)      <  horizontal cast / roll-forward      >>  break",
+        (52, first.rect.height - 18),
+        "vertical cast (footing)",
         fontname="helv",
-        fontsize=7,
+        fontsize=8,
+        color=BLUE,
+    )
+    first.insert_text(
+        (186, first.rect.height - 18),
+        "horizontal cast / roll-forward          doubled = break",
+        fontname="helv",
+        fontsize=8,
         color=BLUE,
     )
     doc.save(out)
