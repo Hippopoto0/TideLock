@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **PDF/OCR input for the financial-accuracy demo**: `examples/financial_accuracy.py`
+  now accepts a filing PDF — text-layer extraction via PyMuPDF with
+  per-page OCR fallback (tesseract CLI or RapidOCR) on scanned pages,
+  word-box column reconstruction, canonical label resolution, and
+  Companies House-style identity rules that skip lines a filing lacks.
+  Verified against a real scanned Companies House filing (Bromcom
+  Computers PLC): gross-profit footing and net-assets identity both
+  chevron-verified from OCR alone.
 - **Parity features** (see `docs/parity-plan.md`): native provider
   adapters (`OpenAICompatibleModel`, `AnthropicModel` — stdlib urllib
   SSE with real token streaming into `ctx.chunk_sink`, tool-call

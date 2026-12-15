@@ -16,16 +16,31 @@ verification is rules, which is exactly the point: accuracy checks
 must be deterministic and replayable (note the run is checkpointed
 like every TideLock run, so `tidelock show`/`diff` work on it).
 
-Run:  .venv/bin/python examples/financial_accuracy.py
+Run:  .venv/bin/python examples/financial_accuracy.py            # built-in CSV demo
+      .venv/bin/python examples/financial_accuracy.py filing.pdf  # real filing (text or OCR)
+
+PDF mode: pages with a text layer are extracted directly; scanned
+pages go through OCR (tesseract CLI if installed, else RapidOCR —
+`pip install pymupdf rapidocr-onnxruntime`). Word/box positions
+reconstruct the two amount columns. Rules whose lines a given
+filing does not carry are skipped, so the same engine verifies a
+Companies House balance sheet (net-assets identity etc.).
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from tidelock import Flow, PipelineState, step
+from tidelock.errors import TideLockError
 
 # Northwind Traders Ltd — FY2024 comparatives + FY2025 current year.
 # Deliberate breaks are marked with `# BREAK` comments in README terms:
@@ -69,6 +84,9 @@ cashflow,Net change in cash,41000,25000
 
 class State(PipelineState):
     raw: str = ""
+    pdf_path: str = ""
+    page_lines: list[Any] = []
+    page_count: int = 0
     statements: dict[str, dict[str, dict[str, int]]] = {}
     results: list[dict[str, Any]] = []
     report: list[str] = []
@@ -79,12 +97,187 @@ def fmt(amount: int) -> str:
     return f"({abs(amount):,})" if amount < 0 else f"{amount:,}"
 
 
+def _canon(label: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", label.upper())
+
+
+_AMOUNT_RE = re.compile(r"\(?-?\d[\d,]*\)?")
+
+_OCR_ENGINE: Any = None
+
+
+def _amounts_from_text(text: str) -> list[int]:
+    out: list[int] = []
+    for match in _AMOUNT_RE.finditer(text):
+        token = match.group(0)
+        digits = token.strip("()").replace(",", "").lstrip("-")
+        if not digits.isdigit():
+            continue
+        value = int(digits)
+        out.append(-value if token.startswith("(") or token.startswith("-") else value)
+    return out
+
+
+def _group_boxes(boxes: list[tuple[float, float, str]], tol: float) -> list[list[list[Any]]]:
+    """Group (x_fraction, y_center, text) boxes into lines by y proximity."""
+    grouped: list[list[Any]] = []
+    for xfrac, yc, text in sorted(boxes, key=lambda b: b[1]):
+        if grouped and abs(yc - grouped[-1][0]) < tol:
+            grouped[-1][1].append([xfrac, text])
+        else:
+            grouped.append([yc, [[xfrac, text]]])
+    return [sorted(line_boxes, key=lambda b: b[0]) for _yc, line_boxes in grouped]
+
+
+def _ocr_page_lines(page: Any, dpi: int = 250) -> list[list[list[Any]]]:
+    """OCR one rendered page -> lines of [x_fraction, text] boxes.
+
+    Backend: tesseract CLI when installed, else RapidOCR (ONNX).
+    """
+    pix = page.get_pixmap(dpi=dpi)
+    if shutil.which("tesseract"):
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "page.png"
+            img.write_bytes(pix.tobytes("png"))
+            proc = subprocess.run(
+                ["tesseract", str(img), "stdout", "--psm", "6"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        return [[[0.05, line]] for line in proc.stdout.splitlines() if line.strip()]
+    global _OCR_ENGINE
+    try:
+        import numpy as np
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError as exc:
+        raise TideLockError(
+            "PDF page has no text layer and no OCR backend is available: "
+            "pip install rapidocr-onnxruntime (or install tesseract)"
+        ) from exc
+    if _OCR_ENGINE is None:
+        _OCR_ENGINE = RapidOCR()
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n == 4:
+        img = img[:, :, :3]
+    result, _ = _OCR_ENGINE(img)
+    boxes: list[tuple[float, float, str]] = []
+    for box, text, _prob in result or []:
+        xs = [pt[0] for pt in box]
+        ys = [pt[1] for pt in box]
+        boxes.append(((min(xs) + max(xs)) / 2 / pix.width, (min(ys) + max(ys)) / 2, text))
+    return _group_boxes(boxes, tol=14)
+
+
+def pdf_page_lines(path: str) -> list[list[list[list[Any]]]]:
+    """PDF -> per-page lines of [x_fraction, text] word boxes.
+
+    Pages with a text layer use it directly; sparse/scanned pages
+    fall back to OCR. X positions are normalized to page width so
+    amount columns can be told apart from labels downstream.
+    """
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise TideLockError("PDF input needs pymupdf: pip install pymupdf") from exc
+    doc = pymupdf.open(path)
+    pages: list[list[list[list[Any]]]] = []
+    for page in doc:
+        words = page.get_text("words")
+        if sum(len(w[4]) for w in words) >= 40:
+            width = page.rect.width or 1.0
+            boxes = [
+                ((x0 + x1) / 2 / width, (y0 + y1) / 2, word)
+                for x0, y0, x1, y1, word, *_rest in words
+            ]
+            pages.append(_group_boxes(boxes, tol=5.0))
+        else:
+            pages.append(_ocr_page_lines(page))
+    return pages
+
+
+def statements_from_lines(page_lines: list[Any]) -> dict[str, dict[str, dict[str, int]]]:
+    """Reconstruct statements from word-box lines (PDF text or OCR).
+
+    Amount boxes (right-hand side of the page) map in order to
+    fy2025 then fy2024; everything left of them is the line label.
+    """
+    headings: dict[str, str | None] = {
+        "INCOMESTATEMENT": "income",
+        "BALANCESHEET": "balance",
+        "CASHFLOWSTATEMENT": "cashflow",
+        "STATEMENTOFCASHFLOWS": "cashflow",
+        "STATEMENTOFCHANGESINEQUITY": "equity",
+        # Stop capturing at the notes: numbered lines there are not
+        # statement lines and would pollute the previous section.
+        "NOTESTOTHEFINANCIALSTATEMENTS": None,
+    }
+    statements: dict[str, dict[str, dict[str, int]]] = {}
+    current: str | None = None
+    for page in page_lines:
+        for line in page:
+            joined = " ".join(str(text) for _x, text in line)
+            canon = _canon(joined)
+            # Headings are short lines; prose mentioning e.g. "balance
+            # sheet" must not flip the section.
+            hit = (
+                next((v for k, v in headings.items() if k in canon), None)
+                if len(joined) < 45
+                else None
+            )
+            if hit:
+                current = hit
+                continue
+            if current is None:
+                continue
+            label_parts: list[str] = []
+            amounts: list[int] = []
+            for xfrac, text in line:
+                text = str(text)
+                found = _amounts_from_text(text)
+                if found and float(xfrac) >= 0.45:
+                    amounts.extend(found)
+                elif found and len(line) == 1:
+                    match = _AMOUNT_RE.search(text)
+                    label_parts.append(text[: match.start()] if match else text)
+                    amounts.extend(found)
+                elif text.strip().isdigit() and len(text.strip()) <= 2:
+                    continue  # note-column reference, not a label
+                else:
+                    label_parts.append(text)
+            label = re.sub(r"\s+", " ", " ".join(label_parts)).strip(" .:")
+            label = re.sub(r"\s*\d{1,2}$", "", label).strip()
+            if not label or not amounts:
+                continue
+            entry: dict[str, int] = {"fy2025": amounts[0]}
+            if len(amounts) > 1:
+                entry["fy2024"] = amounts[1]
+            statements.setdefault(current, {})[label] = entry
+    return statements
+
+
+@step(writes=[State.page_lines, State.page_count])
+def extract_pdf_lines(s: State) -> None:
+    """PDF -> word-box lines per page (text layer; OCR on scanned pages).
+
+    Input contract: `s.pdf_path` is a path to a PDF filing. No-op for CSV runs.
+    """
+    if not s.pdf_path:
+        return
+    s.page_lines = pdf_page_lines(s.pdf_path)
+    s.page_count = len(s.page_lines)
+
+
 @step(writes=[State.statements])
 def parse_statements(s: State) -> None:
     """Parse the raw CSV into {statement: {line: {fy2025, fy2024}}}.
 
-    Input contract: `s.raw` is CSV with header statement,line,fy2025,fy2024.
+    Input contract: `s.raw` is CSV with header statement,line,fy2025,fy2024;
+    or `s.page_lines` from a PDF (extracted via extract_pdf_lines).
     """
+    if s.page_lines:
+        s.statements = statements_from_lines(s.page_lines)
+        return
     parsed: dict[str, dict[str, dict[str, int]]] = {}
     for row in csv.DictReader(io.StringIO(s.raw)):
         parsed.setdefault(row["statement"], {})[row["line"]] = {
@@ -212,23 +405,99 @@ RULES: list[dict[str, Any]] = [
             ("cashflow", "Net change in cash", "fy2025", 1),
         ],
     },
+    # Companies House-style filings: labels vary, so these rules only
+    # run when every line they need is present (see verify_arithmetic).
+    {
+        "name": "ch_gross_profit",
+        "statement": "income",
+        "target": "Gross profit",
+        "terms": [("income", "Turnover", "fy2025", 1), ("income", "Cost of sales", "fy2025", -1)],
+    },
+    {
+        "name": "ch_net_assets_identity",
+        "statement": "balance",
+        "target": "Net assets",
+        "terms": [("balance", "Total shareholders' funds", "fy2025", 1)],
+    },
+    {
+        "name": "ch_tla_identity",
+        "statement": "balance",
+        "target": "Total assets less current liabilities",
+        "terms": [
+            ("balance", "Net assets", "fy2025", 1),
+            ("balance", "Creditors: amounts falling due after more than one year", "fy2025", 1),
+            ("balance", "Provisions for liabilities", "fy2025", 1),
+        ],
+    },
+    {
+        "name": "ch_fixed_assets",
+        "statement": "balance",
+        "target": "Fixed assets",
+        "terms": [
+            ("balance", "Intangible assets", "fy2025", 1),
+            ("balance", "Tangible assets", "fy2025", 1),
+        ],
+    },
+    {
+        "name": "ch_current_assets",
+        "statement": "balance",
+        "target": "Current assets",
+        "terms": [
+            ("balance", "Stocks", "fy2025", 1),
+            ("balance", "Debtors", "fy2025", 1),
+            ("balance", "Cash at bank and in hand", "fy2025", 1),
+        ],
+    },
+    {
+        "name": "ch_shareholders_funds",
+        "statement": "balance",
+        "target": "Total shareholders' funds",
+        "terms": [
+            ("balance", "Called up share capital", "fy2025", 1),
+            ("balance", "Profit and loss account", "fy2025", 1),
+        ],
+    },
 ]
 
 
 @step(requires=[State.statements], writes=[State.results])
 def verify_arithmetic(s: State) -> None:
     """Run every footing / cross-cast / roll-forward rule for FY2025."""
+    # Resolve rule labels canonically (OCR/text labels vary in spacing
+    # and punctuation) and skip rules whose lines this filing lacks.
+    canon_maps = {
+        stmt: {_canon(label): label for label in lines} for stmt, lines in s.statements.items()
+    }
+
+    def resolve(stmt: str, name: str) -> str | None:
+        canon_map = canon_maps.get(stmt, {})
+        canon = _canon(name)
+        # OCR often drops/splits a leading TOTAL; try both spellings.
+        candidates = [canon, canon[5:] if canon.startswith("TOTAL") else "TOTAL" + canon]
+        return next((canon_map[c] for c in candidates if c in canon_map), None)
+
     results: list[dict[str, Any]] = []
     for rule in RULES:
-        reported = s.statements[rule["statement"]][rule["target"]]["fy2025"]
-        expected = sum(
-            sign * s.statements[stmt][line][year] for stmt, line, year, sign in rule["terms"]
-        )
+        target_label = resolve(rule["statement"], rule["target"])
+        if target_label is None or "fy2025" not in s.statements[rule["statement"]][target_label]:
+            continue
+        terms: list[tuple[str, str, str, int]] = []
+        missing = False
+        for stmt, line, year, sign in rule["terms"]:
+            display = resolve(stmt, line)
+            if display is None or year not in s.statements[stmt][display]:
+                missing = True
+                break
+            terms.append((stmt, display, year, sign))
+        if missing:
+            continue
+        reported = s.statements[rule["statement"]][target_label]["fy2025"]
+        expected = sum(sign * s.statements[stmt][line][year] for stmt, line, year, sign in terms)
         results.append(
             {
                 "name": rule["name"],
                 "statement": rule["statement"],
-                "target": rule["target"],
+                "target": target_label,
                 "reported": reported,
                 "expected": expected,
                 "diff": reported - expected,
@@ -258,12 +527,15 @@ def annotate_report(s: State) -> None:
         "equity": "Equity",
     }
     lines: list[str] = []
+    if s.page_count:
+        lines.append(f"Source: PDF — {s.page_count} pages (text layer / OCR)")
     for statement in ("income", "balance", "cashflow", "equity"):
         if statement not in s.statements:
             continue
         lines.append(f"\n{titles[statement]} — FY2025 (FY2024 comparative)")
         for line_name, amounts in s.statements[statement].items():
-            row = f"  {line_name:<45} {fmt(amounts['fy2025']):>12}  {fmt(amounts['fy2024']):>12}"
+            prior = fmt(amounts["fy2024"]).rjust(12) if "fy2024" in amounts else " " * 12
+            row = f"  {line_name:<45} {fmt(amounts['fy2025']):>12}  {prior}"
             checks = by_line.get((statement, line_name), [])
             breaks = [r for r in checks if not r["ok"]]
             if breaks:
@@ -292,7 +564,12 @@ def print_report(s: State) -> None:
     print("\n".join(s.report))
 
 
-flow = Flow(parse_statements >> verify_arithmetic >> annotate_report >> print_report)
+flow = Flow(
+    extract_pdf_lines >> parse_statements >> verify_arithmetic >> annotate_report >> print_report
+)
 
 if __name__ == "__main__":
-    flow.run(raw=RAW_CSV)
+    if len(sys.argv) > 1:
+        flow.run(pdf_path=sys.argv[1])
+    else:
+        flow.run(raw=RAW_CSV)

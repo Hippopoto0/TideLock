@@ -38,5 +38,70 @@ class TestFinancialAccuracy(unittest.TestCase):
         self.assertIn("› verified", gross_line)
 
 
+class TestPdfExtraction(unittest.TestCase):
+    def test_statements_from_lines_columns_and_headings(self) -> None:
+        page_lines = [
+            [
+                [[0.05, "INCOME STATEMENT"]],
+                [[0.05, "TURNOVER"], [0.6, "38,152,480"], [0.85, "31,603,464"]],
+                [[0.05, "Cost of sales"], [0.6, "12,623,884"], [0.85, "9,615,421"]],
+                [[0.05, "GROSS PROFIT"], [0.6, "25,528,596"], [0.85, "21,988,043"]],
+                [[0.05, "Our robust balance sheet is strong"]],
+            ],
+            [
+                [[0.05, "BALANCE SHEET"]],
+                [[0.05, "NET ASSETS"], [0.6, "17,804,008"]],
+                [[0.05, "SHAREHOLDERS' FUNDS"], [0.6, "17,804,008"]],
+            ],
+        ]
+        statements = fa.statements_from_lines(page_lines)
+        self.assertEqual(statements["income"]["TURNOVER"], {"fy2025": 38152480, "fy2024": 31603464})
+        self.assertEqual(statements["income"]["Cost of sales"]["fy2025"], 12623884)
+        # Prose mentioning "balance sheet" must not flip the section.
+        self.assertEqual(statements["balance"]["NET ASSETS"]["fy2025"], 17804008)
+        # Canonical-resolution identity checks run and verify end-to-end.
+        result = fa.flow.run(page_lines=page_lines)
+        self.assertEqual(result.status, "completed")
+        by_name = {r["name"]: r for r in result.state.results}
+        self.assertTrue(by_name["ch_gross_profit"]["ok"])
+        self.assertTrue(by_name["ch_net_assets_identity"]["ok"])
+
+    def test_pdf_text_layer_and_ocr_paths(self) -> None:
+        import importlib.util
+
+        pymupdf = importlib.util.find_spec("pymupdf")
+        if pymupdf is None:
+            self.skipTest("pymupdf not installed")
+        import pymupdf as fitz
+
+        with __import__("tempfile").TemporaryDirectory() as tmp:
+            text_pdf = f"{tmp}/text.pdf"
+            doc = fitz.open()
+            page = doc.new_page()
+            page.insert_text((72, 72), "BALANCE SHEET")
+            page.insert_text((72, 120), "NET ASSETS")
+            page.insert_text((400, 120), "100")
+            page.insert_text((72, 150), "TOTAL SHAREHOLDERS FUNDS")
+            page.insert_text((400, 150), "100")
+            doc.save(text_pdf)
+            pages = fa.pdf_page_lines(text_pdf)
+            statements = fa.statements_from_lines(pages)
+            self.assertEqual(statements["balance"]["NET ASSETS"]["fy2025"], 100)
+
+            rapid = importlib.util.find_spec("rapidocr_onnxruntime")
+            if rapid is None:
+                self.skipTest("rapidocr not installed (OCR path)")
+            # Image-only PDF: render the text page, embed as image, OCR it back.
+            pix = page.get_pixmap(dpi=150)
+            img_pdf = f"{tmp}/scanned.pdf"
+            img_doc = fitz.open()
+            img_page = img_doc.new_page(width=pix.width, height=pix.height)
+            img_page.insert_image(img_page.rect, pixmap=pix)
+            img_doc.save(img_pdf)
+            ocr_pages = fa.pdf_page_lines(img_pdf)
+            joined = " ".join(str(t) for pg in ocr_pages for line in pg for _x, t in line)
+            self.assertIn("NET", joined.upper().replace(" ", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
