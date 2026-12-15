@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Stream mode for the A2UI demo**: `POST /api/chat/stream` (SSE)
+  forwards TideLock lifecycle/tool events and live model text deltas
+  (from `opencode run --format json` in the CLI-backed model) as they
+  happen, ending with the validated result event. The React chat shows
+  stage labels and a streaming preview while the agent works.
 - **Generic `output_format=` for `@agent`** plus a capability registry
   (`tidelock.capabilities.CapabilityRegistry`): plugins `install()`
   themselves as kind+name providers (memory, output formats, tools),

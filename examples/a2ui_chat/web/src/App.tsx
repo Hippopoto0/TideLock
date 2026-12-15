@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
-type ChatEntry = { id: number; role: "user" | "assistant" | "system"; text: string };
+type ChatEntry = { id: number; role: "user" | "assistant" | "system"; text: string; streaming?: boolean };
 
 const SUGGESTIONS = [
   "Plan a morning in Kyoto",
@@ -23,6 +23,7 @@ export default function App() {
   const [surfaces, setSurfaces] = useState<any[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<string | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const idRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -69,21 +70,99 @@ export default function App() {
     return data;
   }
 
+  function processWireMessages(messages: any[]) {
+    // A surface from an earlier turn may be re-created; delete it first so
+    // the processor accepts the new createSurface instead of erroring.
+    const existing: Map<string, unknown> = (processor.model as any).surfacesMap;
+    const safe = messages.flatMap((message: any) => {
+      const surfaceId = message?.createSurface?.surfaceId;
+      return surfaceId && existing.has(surfaceId)
+        ? [{ version: message.version ?? "1.0", deleteSurface: { surfaceId } }, message]
+        : [message];
+    });
+    (processor as any).processMessages(safe);
+  }
+
   async function applyResponse(data: any) {
     if (Array.isArray(data.messages) && data.messages.length > 0) {
-      // A surface from an earlier turn may be re-created; delete it first so
-      // the processor accepts the new createSurface instead of erroring.
-      const existing: Map<string, unknown> = (processor.model as any).surfacesMap;
-      const safe = data.messages.flatMap((message: any) => {
-        const surfaceId = message?.createSurface?.surfaceId;
-        return surfaceId && existing.has(surfaceId)
-          ? [{ version: message.version ?? "1.0", deleteSurface: { surfaceId } }, message]
-          : [message];
-      });
-      (processor as any).processMessages(safe);
+      processWireMessages(data.messages);
     }
     if (data.runId) setRunId(data.runId);
     if (data.answerText) append("assistant", data.answerText);
+  }
+
+  function stageLabel(eventType: string, event: any): string {
+    if (eventType === "ToolCalled") return `Searching (${event?.tool ?? "tool"})…`;
+    if (eventType === "ToolResult") return "Composing UI…";
+    if (eventType === "StepStarted") return `Running ${event?.node ?? "step"}…`;
+    if (eventType === "StepCompleted") return "Composing UI…";
+    return "Agent is composing UI…";
+  }
+
+  async function sendTextStream(text: string): Promise<boolean> {
+    let res: Response;
+    try {
+      res = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+    } catch {
+      return false;
+    }
+    if (!res.ok || !res.body) return false;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let streamingId: number | null = null;
+    const dropStreaming = () => {
+      if (streamingId !== null) {
+        const id = streamingId;
+        setEntries((prev) => prev.filter((e) => e.id !== id));
+        streamingId = null;
+      }
+    };
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+        if (!dataLine) continue;
+        let data: any;
+        try {
+          data = JSON.parse(dataLine.slice(5).trim());
+        } catch {
+          continue;
+        }
+        if (data.kind === "progress") {
+          setStage(stageLabel(data.eventType, data.event));
+        } else if (data.kind === "text") {
+          if (streamingId === null) {
+            idRef.current += 1;
+            streamingId = idRef.current;
+            const id = streamingId;
+            setEntries((prev) => [...prev, { id, role: "assistant", text: "", streaming: true }]);
+          }
+          const id = streamingId;
+          const delta = String(data.delta ?? "");
+          setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, text: e.text + delta } : e)));
+        } else if (data.kind === "result") {
+          dropStreaming();
+          setStage(null);
+          await applyResponse(data);
+          return true;
+        } else if (data.kind === "error") {
+          dropStreaming();
+          append("system", `Error: ${data.error}`);
+          return true;
+        }
+      }
+    }
+    dropStreaming();
+    return false;
   }
 
   async function sendText(text: string) {
@@ -92,12 +171,17 @@ export default function App() {
     append("user", trimmed);
     setDraft("");
     setBusy(true);
+    setStage("Agent is composing UI…");
     try {
-      await applyResponse(await callApi("/api/chat", { text: trimmed }));
+      const streamed = await sendTextStream(trimmed);
+      if (!streamed) {
+        await applyResponse(await callApi("/api/chat", { text: trimmed }));
+      }
     } catch (err) {
       append("system", `Error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
+      setStage(null);
     }
   }
 
@@ -176,6 +260,14 @@ export default function App() {
               <div key={entry.id} className="text-center font-mono text-xs text-muted-foreground">
                 {entry.text}
               </div>
+            ) : entry.streaming ? (
+              <div key={entry.id} className="flex justify-start">
+                <div className="max-w-[85%] overflow-hidden rounded-2xl rounded-bl-sm border bg-card px-4 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground shadow-sm">
+                  <div className="max-h-28 overflow-hidden whitespace-pre-wrap break-all opacity-70">
+                    {entry.text}
+                  </div>
+                </div>
+              </div>
             ) : (
               <div key={entry.id} className="flex justify-start">
                 <div className="max-w-[85%] rounded-2xl rounded-bl-sm border bg-card px-4 py-2 text-sm shadow-sm">
@@ -197,7 +289,7 @@ export default function App() {
           {busy ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin text-primary" />
-              Agent is composing UI…
+              {stage ?? "Agent is composing UI…"}
             </div>
           ) : null}
           <div ref={bottomRef} />

@@ -116,5 +116,67 @@ class TestA2uiPlugin(unittest.TestCase):
         self.assertIn("invalid output via output_format", str(result.error))
 
 
+@unittest.skipUnless(HAS_A2UI, "a2ui-agent-sdk not installed")
+class TestChatStream(unittest.TestCase):
+    def test_collect_cli_text_deltas(self) -> None:
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "a2ui_chat"))
+        import pipeline
+
+        deltas: list[str] = []
+        lines = [
+            json.dumps({"type": "step_start", "part": {"id": "p1", "type": "step-start"}}),
+            json.dumps({"type": "text", "part": {"id": "p1", "type": "text", "text": "Hel"}}),
+            json.dumps({"type": "text", "part": {"id": "p1", "type": "text", "text": "Hello"}}),
+            json.dumps({"type": "step_finish", "part": {"id": "p1", "type": "step-finish"}}),
+        ]
+        result = pipeline.collect_cli_text(lines, deltas.append)
+        self.assertEqual(result, "Hello")
+        self.assertEqual(deltas, ["Hel", "lo"])
+
+    def test_sse_chat_stream_endpoint(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import time
+        import urllib.request
+        from pathlib import Path
+
+        root = Path(__file__).parent.parent
+        env = {**os.environ, "PORT": "8199"}
+        env.pop("TIDLOCK_DEMO_MODEL", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(root / "examples" / "a2ui_chat" / "server.py")],
+            cwd=tempfile.mkdtemp(),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(
+                        "http://127.0.0.1:8199/api/healthz", timeout=2
+                    ) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.2)
+            req = urllib.request.Request(
+                "http://127.0.0.1:8199/api/chat/stream",
+                data=json.dumps({"text": "Plan a morning in Kyoto"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = resp.read().decode()
+            self.assertIn("event: progress", body)
+            self.assertIn("event: result", body)
+            self.assertIn('"status": "completed"', body)
+        finally:
+            proc.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()

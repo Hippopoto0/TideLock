@@ -12,14 +12,45 @@ Dev:  pair with `npm run dev` in web/ (Vite proxies /api here).
 
 from __future__ import annotations
 
+import contextvars
+import dataclasses
 import json
 import os
+import queue
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from pipeline import flow  # noqa: E402
+import pipeline as _pipeline  # noqa: E402
+
+from tidelock import Plugin  # noqa: E402
+
+flow = _pipeline.flow
+
+# Per-request SSE sink, set by the streaming handler's worker thread.
+_sink: contextvars.ContextVar = contextvars.ContextVar("a2ui_chat_sse", default=None)
+
+
+class _StreamTap(Plugin):
+    """Forwards lifecycle/tool events to the current request's SSE queue."""
+
+    name = "stream-tap"
+
+    def on_event(self, ctx, event) -> None:
+        sink = _sink.get()
+        if sink is not None:
+            sink(
+                {
+                    "kind": "progress",
+                    "eventType": type(event).__name__,
+                    "event": dataclasses.asdict(event),
+                }
+            )
+
+
+flow.use(_StreamTap())
 
 _DIST = Path(__file__).parent / "web" / "dist"
 _last_run = None
@@ -88,6 +119,9 @@ class Handler(BaseHTTPRequestHandler):
         global _last_run
         try:
             payload = self._body()
+            if self.path == "/api/chat/stream":
+                self._handle_chat_stream(payload)
+                return
             if self.path == "/api/chat":
                 result = flow.run(prompt_text=str(payload.get("text") or ""))
             elif self.path == "/api/action":
@@ -109,6 +143,47 @@ class Handler(BaseHTTPRequestHandler):
             return
         _last_run = result
         self._send_json(_run_result(result), 200 if result.status == "completed" else 500)
+
+    def _handle_chat_stream(self, payload: dict) -> None:
+        global _last_run
+        events: queue.Queue = queue.Queue()
+
+        def worker() -> None:
+            global _last_run
+            sink_token = _sink.set(lambda item: events.put(item))
+            text_token = _pipeline.stream_sink.set(
+                lambda delta: events.put({"kind": "text", "delta": delta})
+            )
+            try:
+                result = flow.run(prompt_text=str(payload.get("text") or ""))
+                _last_run = result
+                events.put({"kind": "result", **_run_result(result)})
+            except Exception as exc:  # surfaced to the client as an SSE error event
+                events.put({"kind": "error", "error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                _sink.reset(sink_token)
+                _pipeline.stream_sink.reset(text_token)
+                events.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.close_connection = True
+        self.end_headers()
+        while True:
+            try:
+                item = events.get(timeout=15)
+            except queue.Empty:
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                continue
+            if item is None:
+                break
+            kind = item.get("kind", "message")
+            self.wfile.write(f"event: {kind}\ndata: {json.dumps(item)}\n\n".encode())
+            self.wfile.flush()
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
         pass

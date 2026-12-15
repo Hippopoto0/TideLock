@@ -11,6 +11,7 @@ fork edits), an updated confirmation surface.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
@@ -29,6 +30,10 @@ from tidelock import (
     step,
     tool,
 )
+
+# Set by the demo server per-request: receives streamed text deltas.
+stream_sink: contextvars.ContextVar = contextvars.ContextVar("a2ui_chat_stream", default=None)
+
 
 _plugin = A2uiPlugin()
 
@@ -109,6 +114,44 @@ def fake_model(messages, tool_schemas):
     return _wire(_plan_messages(confirmed="USER ACTION" in joined))
 
 
+def collect_cli_text(lines, sink=None) -> str:
+    """Collect final text from `opencode run --format json` NDJSON lines.
+
+    Text parts arrive as cumulative snapshots keyed by part id; forwards
+    only the new suffix of each part to *sink* (stream deltas) and returns
+    the concatenated final text in arrival order.
+    """
+    parts: dict[str, str] = {}
+    order: list[str] = []
+    sent: dict[str, str] = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            parts.setdefault("__raw__", "")
+            parts["__raw__"] += line + "\n"
+            if "__raw__" not in order:
+                order.append("__raw__")
+            continue
+        part = event.get("part") or {}
+        if event.get("type") != "text" or part.get("type") != "text":
+            continue
+        part_id = str(part.get("id") or "__text__")
+        full = str(part.get("text") or "")
+        if part_id not in parts:
+            order.append(part_id)
+        parts[part_id] = full
+        if sink is not None:
+            previous = sent.get(part_id, "")
+            if full.startswith(previous) and len(full) > len(previous):
+                sink(full[len(previous) :])
+                sent[part_id] = full
+    return "".join(parts[part_id] for part_id in order)
+
+
 def cli_model(messages, tool_schemas):
     """Real model calls via the OpenCode CLI (Muse Ember 1.1 Free, Go tier).
 
@@ -125,18 +168,31 @@ def cli_model(messages, tool_schemas):
         '"args": {"q": "..."}}]}. Otherwise respond with ONLY the A2UI blocks.'
     )
     prompt = f"{transcript}\n\n{instruction}"
+    sink = stream_sink.get()
     try:
-        proc = subprocess.run(
-            ["opencode", "run", "--model", "opencode-go/muse-ember-1.1-free", prompt],
-            capture_output=True,
+        proc = subprocess.Popen(
+            [
+                "opencode",
+                "run",
+                "--format",
+                "json",
+                "--model",
+                "opencode-go/muse-ember-1.1-free",
+                prompt,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=240,
+            bufsize=1,
         )
+        assert proc.stdout is not None
+        text = collect_cli_text(proc.stdout, sink)
+        returncode = proc.wait(timeout=240)
     except Exception as exc:
         print(f"    cli_model: opencode CLI failed ({exc}); falling back to scripted model")
         return fake_model(messages, tool_schemas)
-    text = (proc.stdout or "").strip()
-    if proc.returncode != 0 or not text:
+    text = (text or "").strip()
+    if returncode != 0 or not text:
         print("    cli_model: opencode returned no usable output; falling back to scripted model")
         return fake_model(messages, tool_schemas)
     if "<a2ui-json>" in text:
