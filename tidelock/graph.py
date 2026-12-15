@@ -177,10 +177,19 @@ class Node:
         if self.state_cls is None and self.func is not None:
             object.__setattr__(self, "state_cls", _infer_state_cls(self.func))
 
-    async def execute(self, shared: Any, _ctx: ExecutionContext | None = None) -> Any:
-        """Run this node's callable against *shared* state."""
+    async def execute(self, shared: Any, ctx: ExecutionContext | None = None) -> Any:
+        """Run this node's callable against *shared* state.
+
+        Callables declaring a second positional parameter receive the
+        ExecutionContext as well: ``def step(s, ctx)``.
+        """
         assert self.func is not None, f"node '{self.name}' has no callable"
-        result = self.func(shared)
+        try:
+            params = list(inspect.signature(self.func).parameters.values())
+        except (TypeError, ValueError):
+            params = []
+        positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        result = self.func(shared, ctx) if len(positional) >= 2 else self.func(shared)
         if inspect.isawaitable(result):
             result = await result
         return result

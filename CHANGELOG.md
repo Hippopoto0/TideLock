@@ -7,6 +7,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Plugin system.** Explicit `.use(plugin)` / `plugins=[...]` registration
+  with name + `api_version` validation; lifecycle hooks and an event bus
+  (`RunStarted`, `StepCompleted`, `ToolCalled`, … in `tidelock.events`)
+  replacing ad-hoc callbacks; `ExecutionContext` plugin registry with
+  `ctx.plugin()`/`ctx.memory()` accessors. Entry-point discovery via
+  `discover_plugins()` (`tidelock.plugins` group) — listing only,
+  registration stays explicit.
+- **Memory plugins.** `Memory` protocol + `MemoryRecord`; `InMemoryMemory`
+  and stdlib-only `SqliteMemory` backends. `@agent(memory=...)` recalls
+  context before the loop and remembers the exchange after, through a
+  per-run journal (`RunStore.plugin_journal_*`, copied on fork) so
+  resume/replay are faithful and backend commits happen exactly once.
+- **Typed tools.** `@tool` with Pydantic input/output models (schema +
+  runtime validation + handler types), capabilities, per-tool
+  `needs_approval`, `ToolContext` injection, `ToolPack` bundles, and
+  `ToolApprovalPolicy` plugins. Tool/validation errors are fed back to
+  the model as tool results. `@agent(stop_when=[...])` adds composable
+  stop conditions (`step_count_is`, `has_successful_tool_call`).
+- **Store protocol** (`tidelock.store.Store`) for alternative backends,
+  `AgentModel` protocol for providers, and `tidelock.testing` utilities
+  (`FakeModel`, `RecordingPlugin`).
+- `docs/plugins.md` plugin author guide and `examples/plugin_memory.py`.
+
 - **Typed step contracts.** `requires`/`ensures`/`writes` accept
   `FieldRef`s (`State.cleaned`) — typo'd fields now fail at import via
   `AttributeError` instead of mid-run. `@step(writes=[...])` declares a

@@ -19,7 +19,7 @@ import sqlite3
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import msgpack
 import pandas as pd
@@ -177,6 +177,51 @@ def _read_checkpoint_fields(node_dir: str) -> dict[str, Any]:
         with open(m_file, "rb") as f:
             fields[key] = msgpack.unpackb(f.read(), raw=False)
     return fields
+
+
+@runtime_checkable
+class Store(Protocol):
+    """The storage contract execution/display/cli depend on.
+
+    `RunStore` is the filesystem implementation. Alternative backends
+    (single-file SQLite, object storage) implement this protocol —
+    core code never assumes a layout beyond these operations.
+    """
+
+    runs_dir: str
+
+    def run_dir(self, pid: str) -> str: ...
+    def node_dir(self, pid: str, node_name: str) -> str: ...
+    def resolve_run_ref(self, ref: str) -> str: ...
+    def parse_run_ref(self, ref: str) -> tuple[str, str | None]: ...
+    def load_run_summary(self, pid: str) -> dict[str, Any] | None: ...
+    def load_run_metadata(self, pid: str) -> list[str] | None: ...
+    def save_run_metadata(
+        self, pid: str, nodes: list[str], fingerprint: str | None = ...
+    ) -> None: ...
+    def update_run_metadata(self, pid: str, **fields: Any) -> None: ...
+    def save_node_state(self, pid: str, node_name: str, shared: BaseModel) -> None: ...
+    def save_node_checkpoint(
+        self, pid: str, node_name: str, shared: BaseModel, action: str
+    ) -> None: ...
+    def load_node_checkpoint(
+        self, pid: str, node_name: str, shared: BaseModel, *, validate: bool = ...
+    ) -> str: ...
+    def load_checkpoint_fields(self, pid: str, node_name: str) -> dict[str, Any]: ...
+    def save_step_meta(self, pid: str, node_name: str, meta: dict[str, Any]) -> None: ...
+    def load_step_meta(self, pid: str, node_name: str) -> dict[str, Any] | None: ...
+    def node_has_checkpoint(self, pid: str, node_name: str) -> bool: ...
+    def branch_run(
+        self, source_pid: str, from_node: str, *, downstream: set[str] | None = ...
+    ) -> str: ...
+    def list_run_nodes(self, pid: str, *, checkpointed_only: bool = ...) -> list[str]: ...
+    def apply_state_edits(
+        self, pid: str, node_name: str, edits: dict[str, Any]
+    ) -> dict[str, Any]: ...
+    def get_map_item(self, pid: str, node_name: str, key: str) -> Any: ...
+    def put_map_item(self, pid: str, node_name: str, key: str, result: Any) -> None: ...
+    def plugin_journal_get(self, pid: str, namespace: str, key: str) -> Any: ...
+    def plugin_journal_put(self, pid: str, namespace: str, key: str, value: Any) -> None: ...
 
 
 class RunStore:
@@ -456,6 +501,9 @@ class RunStore:
             os.path.join(self.runs_dir, source_pid, "metadata.json"),
             os.path.join(new_dir, "metadata.json"),
         )
+        source_plugins = os.path.join(self.runs_dir, source_pid, "_plugins")
+        if os.path.isdir(source_plugins):
+            shutil.copytree(source_plugins, os.path.join(new_dir, "_plugins"))
 
         # Copy every checkpoint that is NOT downstream of from_node. (The old
         # BFS-prefix rule dropped completed split siblings that happen to
@@ -551,3 +599,23 @@ class RunStore:
         """Checkpoint one map() item result. Raises if *result* is not msgpack-able."""
         payload = msgpack.packb([key, result], use_bin_type=True)
         _atomic_write_bytes(self._map_item_path(pid, node_name, key), payload)
+
+    def _plugin_journal_path(self, pid: str, namespace: str, key: str) -> str:
+        safe_ns = namespace.replace("/", "_")
+        safe_key = key.replace("/", "_")
+        return os.path.join(self.runs_dir, pid, "_plugins", safe_ns, f"{safe_key}.msgpack")
+
+    def plugin_journal_get(self, pid: str, namespace: str, key: str) -> Any:
+        """Read one journalled plugin value for a run, or None if absent."""
+        path = self._plugin_journal_path(pid, namespace, key)
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as f:
+            return msgpack.unpackb(f.read(), raw=False)
+
+    def plugin_journal_put(self, pid: str, namespace: str, key: str, value: Any) -> None:
+        """Journal one msgpack-able plugin value under a run (fork copies it)."""
+        _atomic_write_bytes(
+            self._plugin_journal_path(pid, namespace, key),
+            msgpack.packb(value, use_bin_type=True),
+        )

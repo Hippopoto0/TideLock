@@ -18,6 +18,17 @@ from tidelock.display import diff_runs as _diff_runs_impl
 from tidelock.display import show_run as _show_run_impl
 from tidelock.editing import edit_checkpoint_state as _edit_checkpoint_impl
 from tidelock.errors import AgentError, BudgetExceeded, ContractError, StepFailure, TideLockError
+from tidelock.events import (
+    Event,
+    RunCompleted,
+    RunStarted,
+    StepCompleted,
+    StepFailed,
+    StepSkipped,
+    StepStarted,
+    ToolCalled,
+    ToolResult,
+)
 from tidelock.execution import Flow, Run, _flow_fingerprint, _predecessor_node, get_run, list_runs
 from tidelock.graph import (
     ConditionalBranch,
@@ -32,6 +43,8 @@ from tidelock.graph import (
     map,
     split,
 )
+from tidelock.memory import InMemoryMemory, Memory, SqliteMemory
+from tidelock.plugins import AgentModel, MemoryRecord, Plugin, available_plugins, discover_plugins
 from tidelock.registry import _flow_generator as _registry_generator
 from tidelock.registry import _flow_instance as _registry_instance
 from tidelock.runtime import ExecutionContext, _parse_budget, current_cost, record_cost
@@ -48,13 +61,16 @@ from tidelock.steps import (
     agent,
     approve,
     ensures,
+    has_successful_tool_call,
     pipeline,
     requires,
     step,
+    step_count_is,
 )
 from tidelock.store import (
     DEFAULT_RUNS_DIR,
     RunStore,
+    Store,
     _atomic_write_bytes,
     _new_pid,
     _read_checkpoint_fields,
@@ -62,6 +78,7 @@ from tidelock.store import (
     load_dataframe_checkpoint,
     save_dataframe_checkpoint,
 )
+from tidelock.tools import Tool, ToolApprovalPolicy, ToolContext, ToolPack, tool
 
 RUNS_DIR = DEFAULT_RUNS_DIR
 
@@ -271,4 +288,29 @@ __all__ = [
     "start_flow",
     "step",
     "update_run_metadata",
+    "AgentModel",
+    "Event",
+    "InMemoryMemory",
+    "Memory",
+    "MemoryRecord",
+    "Plugin",
+    "RunCompleted",
+    "RunStarted",
+    "SqliteMemory",
+    "StepCompleted",
+    "StepFailed",
+    "StepSkipped",
+    "StepStarted",
+    "Store",
+    "Tool",
+    "ToolApprovalPolicy",
+    "ToolCalled",
+    "ToolContext",
+    "ToolPack",
+    "ToolResult",
+    "available_plugins",
+    "discover_plugins",
+    "has_successful_tool_call",
+    "step_count_is",
+    "tool",
 ]

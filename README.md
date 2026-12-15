@@ -208,6 +208,28 @@ callables (schemas generated from name/docstring/signature), usage cost is
 recorded against the run budget, and exceeding `max_steps` fails the step.
 See `examples/agent_research.py` for a runnable offline fake model.
 
+### Plugins & memory
+
+Cross-cutting behaviour — memory backends, model providers, observability,
+tool packs, approval policies, alternative stores — lives in **plugins**,
+registered explicitly on the flow:
+
+```python
+flow = Flow(plan >> research >> polish).use(SqliteMemory("memory.db", name="notes"))
+
+
+@agent(model=..., into=State.claims, memory="notes", requires=[State.topic])
+def research(s: State):
+    """Research {s.topic}…"""  # recalled memory injected; answer remembered
+    ...
+```
+
+Plugins receive lifecycle hooks and events (`StepCompleted`, `ToolCalled`,
+usage…), memory recall/remember is journalled per run so resume/fork stay
+faithful, and typed tools (`@tool` with Pydantic input models) carry
+capabilities and per-tool approval. Full author guide:
+[`docs/plugins.md`](docs/plugins.md); runnable demo: `examples/plugin_memory.py`.
+
 ### State
 
 State is a Pydantic model. `PipelineState` adds bare-collection defaults
@@ -315,6 +337,7 @@ checkpoint you can resume with a larger `--budget`.
 | `examples/conditional_routing.py` | `StrEnum` routing with `.on(...)`, chains after conditionals |
 | `examples/failure_and_resume.py` | Crash → `show` → `resume last-failed` (or `--edit`); `cache=True` replay |
 | `examples/agent_research.py` | Flagship: `map()` per-item resume, `@agent` loop, contracts, `approve()`, budgets (offline fake model) |
+| `examples/plugin_memory.py` | `SqliteMemory` plugin: agent recall/remember across runs, run journalling |
 | `examples/split_pipeline.py` | Concurrent `split()` branches, retries, partial-failure resume |
 | `examples/sales_pipeline.py` | DataFrame pipeline, contracts, TUI inspection |
 

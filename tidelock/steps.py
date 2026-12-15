@@ -17,10 +17,13 @@ import typer
 from pydantic import BaseModel
 
 from tidelock.errors import AgentError, ContractError, TideLockError
+from tidelock.events import ToolCalled, ToolResult
 from tidelock.graph import Node, RetryPolicy
+from tidelock.memory import MemoryRecord, recall_journaled, remember_journaled
 from tidelock.registry import register_flow_generator
 from tidelock.runtime import record_cost
 from tidelock.state import FieldRef, _infer_state_cls
+from tidelock.tools import Tool, ToolContext, ToolPack
 
 if TYPE_CHECKING:
     pass
@@ -262,6 +265,16 @@ def _tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     return {"name": fn.__name__, "description": description, "parameters": params}
 
 
+def step_count_is(n: int) -> Callable[..., bool]:
+    """Stop condition: stop after *n* model rounds."""
+    return lambda _messages, rounds, _successful: rounds >= n
+
+
+def has_successful_tool_call(name: str) -> Callable[..., bool]:
+    """Stop condition: stop once tool *name* has returned successfully."""
+    return lambda _messages, _rounds, successful: name in successful
+
+
 def agent(
     *,
     model: Callable[..., Any],
@@ -271,6 +284,8 @@ def agent(
     name: str | None = None,
     cache: bool = False,
     requires: Any = (),
+    memory: Any = None,
+    stop_when: Any = None,
 ) -> Callable[[Callable[..., Any]], Node]:
     """Declare a contained agent-loop step. The decorated body is never called.
 
@@ -290,9 +305,25 @@ def agent(
     from name/docstring/signature. The loop is capped at *max_steps*
     tool rounds and raises AgentError past the cap.
     """
-    tool_list = list(tools or ())
-    schemas = [_tool_schema(t) for t in tool_list]
-    tools_by_name = {t.__name__: t for t in tool_list}
+    # Flatten ToolPacks; entries are typed Tools or plain callables.
+    tool_list: list[Any] = []
+    for entry in tools or ():
+        if isinstance(entry, ToolPack):
+            tool_list.extend(entry.tools.values())
+        else:
+            tool_list.append(entry)
+    schemas = [t.schema() if isinstance(t, Tool) else _tool_schema(t) for t in tool_list]
+    tools_by_name: dict[str, Any] = {}
+    for entry in tool_list:
+        tools_by_name[entry.name if isinstance(entry, Tool) else entry.__name__] = entry
+    if isinstance(stop_when, int):
+        stop_conditions: list[Callable[..., Any]] = [step_count_is(stop_when)]
+    elif stop_when is None:
+        stop_conditions = []
+    elif callable(stop_when):
+        stop_conditions = [stop_when]
+    else:
+        stop_conditions = list(stop_when)
     into_name = into.name if isinstance(into, FieldRef) else (str(into) if into else None)
 
     def decorator(func: Callable[..., Any]) -> Node:
@@ -332,7 +363,7 @@ def agent(
         prompt_template = inspect.getdoc(func) or ""
         state_cls = _infer_state_cls(func)
 
-        async def runner(shared: Any) -> None:
+        async def runner(shared: Any, ctx: Any = None) -> None:
             values = {
                 k: v for k, v in shared.model_dump().items() if not isinstance(v, pd.DataFrame)
             }
@@ -344,6 +375,25 @@ def agent(
                     f"agent '{func.__name__}' prompt references a missing state field: {exc}"
                 ) from exc
             messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+            memory_obj: Any = None
+            if memory is not None:
+                if isinstance(memory, str):
+                    if ctx is None:
+                        raise AgentError(
+                            f"agent '{func.__name__}' memory={memory!r} "
+                            "needs a Flow-registered plugin"
+                        )
+                    memory_obj = ctx.plugin(memory)
+                else:
+                    memory_obj = memory
+            if memory_obj is not None and ctx is not None:
+                recalled = await recall_journaled(ctx, memory_obj, func.__name__, system_prompt)
+                if recalled:
+                    context_text = "\n".join(f"- {r.text}" for r in recalled)
+                    messages.append(
+                        {"role": "system", "content": f"Relevant memory:\n{context_text}"}
+                    )
+            successful_tools: set[str] = set()
             final_text = ""
             for _round in range(max_steps):
                 response = model(messages, schemas)
@@ -371,22 +421,86 @@ def agent(
                         "tool_calls": tool_calls,
                     }
                 )
+                stopped = False
                 for call in tool_calls:
                     tool_name = call.get("name")
-                    tool_fn = tools_by_name.get(tool_name)
-                    if tool_fn is None:
+                    entry = tools_by_name.get(tool_name)
+                    if entry is None:
                         raise AgentError(
                             f"agent '{func.__name__}' model called unknown tool '{tool_name}'"
                         )
-                    tool_result = tool_fn(**(call.get("args") or {}))
-                    if inspect.isawaitable(tool_result):
-                        tool_result = await tool_result
-                    messages.append(
-                        {"role": "tool", "name": tool_name, "content": str(tool_result)}
-                    )
+                    tool_args = call.get("args") or {}
+                    if ctx is not None:
+                        ctx.emit(ToolCalled(ctx.pid, func.__name__, str(tool_name)))
+                    tool_ok = True
+                    try:
+                        if isinstance(entry, Tool):
+                            tool_ctx = ToolContext(ctx, func.__name__, shared, str(tool_name))
+                            parsed_input = entry.validate_input(tool_args)
+                            decision: Any = None
+                            if ctx is not None:
+                                for plugin in ctx.plugins.values():
+                                    approve_fn = getattr(plugin, "approve_tool", None)
+                                    if approve_fn is not None:
+                                        decision = approve_fn(tool_ctx, entry, parsed_input)
+                                        if inspect.isawaitable(decision):
+                                            decision = await decision
+                                        if decision is not None:
+                                            break
+                            if decision is None and entry.needs_approval is not None:
+                                needs = entry.needs_approval
+                                if callable(needs):
+                                    needs = needs(tool_ctx, parsed_input)
+                                    if inspect.isawaitable(needs):
+                                        needs = await needs
+                                if needs:
+                                    decision = approve(f"Run tool {tool_name} with {tool_args!r}?")
+                            if decision is False:
+                                tool_text = "Tool execution denied by approval policy."
+                                tool_ok = False
+                            else:
+                                raw_result = await entry.run(tool_ctx, tool_args)
+                                tool_text = (
+                                    raw_result.model_dump_json()
+                                    if isinstance(raw_result, BaseModel)
+                                    else str(raw_result)
+                                )
+                        else:
+                            raw_result = entry(**tool_args)
+                            if inspect.isawaitable(raw_result):
+                                raw_result = await raw_result
+                            tool_text = str(raw_result)
+                    except Exception as exc:
+                        # Tool/validation errors go back to the model as a tool
+                        # result it can react to, rather than killing the step.
+                        tool_text = f"Tool error: {type(exc).__name__}: {exc}"
+                        tool_ok = False
+                    if ctx is not None:
+                        ctx.emit(ToolResult(ctx.pid, func.__name__, str(tool_name), tool_ok))
+                    if tool_ok:
+                        successful_tools.add(str(tool_name))
+                    messages.append({"role": "tool", "name": tool_name, "content": tool_text})
+                if stop_conditions and any(
+                    cond(messages, _round + 1, frozenset(successful_tools))
+                    for cond in stop_conditions
+                ):
+                    final_text = str(response.get("content") or "")
+                    stopped = True
+                if stopped:
+                    break
             else:
                 raise AgentError(
                     f"agent '{func.__name__}' exceeded max_steps={max_steps} tool rounds"
+                )
+            if memory_obj is not None and ctx is not None and final_text:
+                await remember_journaled(
+                    ctx,
+                    memory_obj,
+                    func.__name__,
+                    MemoryRecord(
+                        text=f"{system_prompt}\n{final_text}",
+                        metadata={"node": func.__name__, "run_id": ctx.pid},
+                    ),
                 )
             target = into_name
             if target is None and "agent_output" in getattr(shared, "model_fields", {}):

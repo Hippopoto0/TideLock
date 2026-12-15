@@ -21,7 +21,16 @@ from pydantic import BaseModel
 from tidelock.display import diff_runs, show_run
 from tidelock.editing import edit_checkpoint_state
 from tidelock.errors import BudgetExceeded, StepFailure, TideLockError
+from tidelock.events import (
+    RunCompleted,
+    RunStarted,
+    StepCompleted,
+    StepFailed,
+    StepSkipped,
+    StepStarted,
+)
 from tidelock.graph import Edge, MapNode, Node, SplitEdge, _Chain, _resolve_label
+from tidelock.plugins import plugin_name
 from tidelock.registry import register_flow_instance
 from tidelock.runtime import ExecutionContext, _parse_budget
 from tidelock.runtime import _current as _current_ctx
@@ -115,6 +124,7 @@ class Flow:
         replay: bool = False,
         pretty: bool = True,
         runs_dir: str | None = None,
+        plugins: Any = (),
     ) -> None:
         if not edge_args:
             raise ValueError("Flow requires at least one edge")
@@ -124,6 +134,9 @@ class Flow:
         self.store = RunStore(runs_dir or os.environ.get("TIDLOCK_RUNS_DIR") or DEFAULT_RUNS_DIR)
         self._transitions: dict[Node, dict[str, Node]] = {}
         self._splits: dict[Node, list[Node]] = {}
+        self.plugins: dict[str, Any] = {}
+        for plugin in plugins or ():
+            self.use(plugin)
         self._custom_hooks = on_node_start is not None or on_node_skip is not None
 
         # Flatten chains/lists; bare consecutive Nodes form a sequential chain.
@@ -280,6 +293,26 @@ class Flow:
             stack.extend(self._transitions.get(current, {}).values())
         return seen
 
+    def use(self, plugin: Any) -> Flow:
+        """Register a plugin (memory, observability, policy, tool pack...).
+
+        Plugins are duck-typed objects with a `name` and `api_version`
+        (see tidelock.plugins.Plugin). Registration is explicit and
+        validated: duplicate names and incompatible api_versions fail fast.
+        Returns self for chaining.
+        """
+        name = plugin_name(plugin)
+        api_version = getattr(plugin, "api_version", 1)
+        if api_version != 1:
+            raise ValueError(
+                f"plugin '{name}' declares api_version={api_version}; "
+                "this TideLock supports api_version=1"
+            )
+        if name in self.plugins:
+            raise ValueError(f"duplicate plugin name '{name}'")
+        self.plugins[name] = plugin
+        return self
+
     def _default_on_start(self, name: str) -> None:
         if self.pretty:
             typer.echo(f"▸ {name}")
@@ -404,6 +437,7 @@ class Flow:
             replay=self.replay if replay is None else replay,
             pretty=self.pretty,
             cost_usd=_starting_cost,
+            plugins=self.plugins,
         )
         token = _current_ctx.set(ctx)
         failure: StepFailure | None = None
@@ -423,14 +457,19 @@ class Flow:
                     current_initial = None
                     if interactive and sys.stdin.isatty():
                         self._render_failure(sf, pid)
-                        choice = questionary.select(
-                            f"Step '{sf.node_name}' failed. What next?",
-                            choices=[
-                                questionary.Choice("Retry this node now", "retry"),
-                                questionary.Choice("Edit checkpoint state & branch-resume", "edit"),
-                                questionary.Choice("Quit (run is checkpointed)", "quit"),
-                            ],
-                        ).ask()
+                        choice = (
+                            ctx.failure_decision(sf)
+                            or questionary.select(
+                                f"Step '{sf.node_name}' failed. What next?",
+                                choices=[
+                                    questionary.Choice("Retry this node now", "retry"),
+                                    questionary.Choice(
+                                        "Edit checkpoint state & branch-resume", "edit"
+                                    ),
+                                    questionary.Choice("Quit (run is checkpointed)", "quit"),
+                                ],
+                            ).ask()
+                        )
                         if choice == "retry":
                             current_mode, current_from = "resume", sf.node_name
                             failure, error, status = None, None, "completed"
@@ -487,6 +526,16 @@ class Flow:
             cost_usd=round(spent, 6),
             duration_s=round((finished_at - run_started_at).total_seconds(), 3),
         )
+        ctx.emit(
+            RunCompleted(
+                pid=pid,
+                status=status,
+                cost_usd=round(spent, 6),
+                duration_s=round((finished_at - run_started_at).total_seconds(), 3),
+                failed_node=failure.node_name if failure else None,
+            )
+        )
+        ctx.notify_run_end(result)
         if status == "failed" and not interactive and not interrupted:
             if failure is not None:
                 self._render_failure(failure, pid)
@@ -511,6 +560,8 @@ class Flow:
         else:
             shared = self.state_cls()
         ctx.state = shared
+        ctx.emit(RunStarted(ctx.pid))
+        ctx.notify_run_start(shared)
         current_node: Node | None = self.start
         force_run = False
         guard = 0
@@ -570,12 +621,16 @@ class Flow:
             and not force_run
             and os.path.exists(os.path.join(node_dir, "_action.msgpack"))
         ):
+            ctx.emit(StepSkipped(pid, node.name))
             self.on_node_skip(node.name)
             action = ctx.store.load_node_checkpoint(pid, node.name, shared)
             return action, False
 
         self.on_node_start(node.name)
+        ctx.emit(StepStarted(pid, node.name))
+        ctx.before_step(node, shared)
         started_at = datetime.now()
+        cost_before = ctx.cost_usd
         try:
             if ctx.budget is not None and ctx.cost_usd >= ctx.budget:
                 raise BudgetExceeded(
@@ -600,6 +655,14 @@ class Flow:
                     )
                     ctx.store.save_node_checkpoint(pid, node.name, shared, action)
                     self._default_on_done(node.name, (completed_at - started_at).total_seconds())
+                    completed_event = StepCompleted(
+                        pid,
+                        node.name,
+                        duration_s=(completed_at - started_at).total_seconds(),
+                        cached=True,
+                    )
+                    ctx.emit(completed_event)
+                    ctx.after_step(node, shared, completed_event)
                     return action, True
             result = await node.execute(shared, ctx)
             action = _resolve_label(result) if result is not None else "default"
@@ -619,6 +682,9 @@ class Flow:
                 ),
             )
             ctx.store.save_node_state(pid, node.name, shared)
+            failed_event = StepFailed(pid, node.name, type(exc).__name__, str(exc))
+            ctx.emit(failed_event)
+            ctx.notify_step_failed(node, shared, failed_event)
             raise StepFailure(node.name, exc) from exc
 
         completed_at = datetime.now()
@@ -636,6 +702,14 @@ class Flow:
         if (node.cache or ctx.replay) and not isinstance(node, MapNode):
             ctx.store._store_cache(node, shared, action, cache_key)
         self._default_on_done(node.name, (completed_at - started_at).total_seconds())
+        completed_event = StepCompleted(
+            pid,
+            node.name,
+            duration_s=(completed_at - started_at).total_seconds(),
+            cost_delta_usd=round(ctx.cost_usd - cost_before, 6),
+        )
+        ctx.emit(completed_event)
+        ctx.after_step(node, shared, completed_event)
         return action, True
 
     async def _run_split(
