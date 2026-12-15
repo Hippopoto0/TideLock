@@ -895,6 +895,7 @@ class Flow:
         failure: StepFailure | None = None
         error: BaseException | None = None
         status = "completed"
+        interrupted = False
         current_mode, current_from, current_initial = mode, from_node, initial_state
         try:
             while True:
@@ -941,7 +942,14 @@ class Flow:
                                 _starting_cost=current_cost(),
                             )
                     break
-                except BaseException as exc:  # unexpected engine errors surface as failed Runs
+                except (KeyboardInterrupt, SystemExit) as exc:
+                    # Record the run as failed, then re-raise below: interrupts
+                    # must never be swallowed into a returned Run.
+                    error = exc
+                    status = "failed"
+                    interrupted = True
+                    break
+                except Exception as exc:  # unexpected engine errors surface as failed Runs
                     error = exc
                     status = "failed"
                     break
@@ -966,11 +974,13 @@ class Flow:
             cost_usd=round(spent, 6),
             duration_s=round((finished_at - run_started_at).total_seconds(), 3),
         )
-        if status == "failed" and not interactive:
+        if status == "failed" and not interactive and not interrupted:
             if failure is not None:
                 self._render_failure(failure, pid)
             elif error is not None:
                 typer.secho(f"❌ {type(error).__name__}: {error}", fg=typer.colors.RED, err=True)
+        if interrupted and error is not None:
+            raise error
         return result
 
     async def _traced_execute(
@@ -1028,6 +1038,28 @@ class Flow:
             else:
                 current_node = current_node.transitions.get("default")
 
+    @staticmethod
+    def _step_meta(
+        started_at: datetime,
+        completed_at: datetime,
+        status: str,
+        attempts: int,
+        error: BaseException | None = None,
+        cached: bool = False,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "status": status,
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat(),
+            "duration_s": round((completed_at - started_at).total_seconds(), 3),
+            "retry_attempts": attempts,
+            "error_type": type(error).__name__ if error is not None else None,
+            "error_message": str(error) if error is not None else None,
+        }
+        if cached:
+            meta["cached"] = True
+        return meta
+
     async def _run_one(
         self, pid: str, node: Node, shared: BaseModel, mode: str, force_run: bool
     ) -> tuple[str, bool]:
@@ -1068,16 +1100,7 @@ class Flow:
                     save_step_meta(
                         pid,
                         node.name,
-                        {
-                            "status": "completed",
-                            "started_at": started_at.isoformat(),
-                            "completed_at": completed_at.isoformat(),
-                            "duration_s": round((completed_at - started_at).total_seconds(), 3),
-                            "retry_attempts": 0,
-                            "error_type": None,
-                            "error_message": None,
-                            "cached": True,
-                        },
+                        self._step_meta(started_at, completed_at, "completed", 0, cached=True),
                     )
                     save_node_checkpoint(pid, node.name, shared, action)
                     self._default_on_done(node.name, (completed_at - started_at).total_seconds())
@@ -1092,15 +1115,13 @@ class Flow:
             save_step_meta(
                 pid,
                 node.name,
-                {
-                    "status": "failed",
-                    "started_at": started_at.isoformat(),
-                    "completed_at": completed_at.isoformat(),
-                    "duration_s": round((completed_at - started_at).total_seconds(), 3),
-                    "retry_attempts": getattr(node.func, "_attempts_taken", 1),
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc),
-                },
+                self._step_meta(
+                    started_at,
+                    completed_at,
+                    "failed",
+                    getattr(node.func, "_attempts_taken", 1),
+                    error=exc,
+                ),
             )
             save_node_state(pid, node.name, shared)
             raise StepFailure(node.name, exc) from exc
@@ -1109,15 +1130,12 @@ class Flow:
         save_step_meta(
             pid,
             node.name,
-            {
-                "status": "completed",
-                "started_at": started_at.isoformat(),
-                "completed_at": completed_at.isoformat(),
-                "duration_s": round((completed_at - started_at).total_seconds(), 3),
-                "retry_attempts": getattr(node.func, "_attempts_taken", 1),
-                "error_type": None,
-                "error_message": None,
-            },
+            self._step_meta(
+                started_at,
+                completed_at,
+                "completed",
+                getattr(node.func, "_attempts_taken", 1),
+            ),
         )
         save_node_checkpoint(pid, node.name, shared, action)
         if (node.cache or getattr(self, "_replay", False)) and not isinstance(node, MapNode):
@@ -1545,6 +1563,26 @@ def save_node_checkpoint(pid: str, node_name: str, shared: BaseModel, action: st
     save_node_state(pid, node_name, shared)
 
 
+def _read_checkpoint_fields(node_dir: str) -> dict[str, Any]:
+    """Read every checkpointed field in *node_dir* (legacy CSV, SQLite, msgpack)."""
+    fields: dict[str, Any] = {}
+    if not os.path.isdir(node_dir):
+        return fields
+    for csv_file in sorted(glob.glob(os.path.join(node_dir, "*.csv"))):
+        key = os.path.splitext(os.path.basename(csv_file))[0]
+        fields[key] = pd.read_csv(csv_file, index_col=0)
+    for db_file in sorted(glob.glob(os.path.join(node_dir, "*.sqlite"))):
+        key = os.path.splitext(os.path.basename(db_file))[0]
+        fields[key] = load_dataframe_checkpoint(db_file)
+    for m_file in sorted(glob.glob(os.path.join(node_dir, "*.msgpack"))):
+        key = os.path.splitext(os.path.basename(m_file))[0]
+        if key in ("_action", "_meta"):
+            continue
+        with open(m_file, "rb") as f:
+            fields[key] = msgpack.unpackb(f.read(), raw=False)
+    return fields
+
+
 def load_node_checkpoint(
     pid: str, node_name: str, shared: BaseModel, *, validate: bool = True
 ) -> str:
@@ -1559,19 +1597,7 @@ def load_node_checkpoint(
     Legacy CSV DataFrame checkpoints (pre-SQLite runs) still load.
     """
     node_dir = os.path.join(RUNS_DIR, pid, node_name)
-    loaded: dict[str, Any] = {}
-    for csv_file in glob.glob(os.path.join(node_dir, "*.csv")):
-        key = os.path.splitext(os.path.basename(csv_file))[0]
-        loaded[key] = pd.read_csv(csv_file, index_col=0)
-    for db_file in glob.glob(os.path.join(node_dir, "*.sqlite")):
-        key = os.path.splitext(os.path.basename(db_file))[0]
-        loaded[key] = load_dataframe_checkpoint(db_file)
-    for m_file in glob.glob(os.path.join(node_dir, "*.msgpack")):
-        key = os.path.splitext(os.path.basename(m_file))[0]
-        if key in ("_action", "_meta"):
-            continue
-        with open(m_file, "rb") as f:
-            loaded[key] = msgpack.unpackb(f.read(), raw=False)
+    loaded = _read_checkpoint_fields(node_dir)
     for key, value in loaded.items():
         setattr(shared, key, value)
     if validate:
@@ -1595,23 +1621,7 @@ def load_node_checkpoint(
 
 def load_checkpoint_fields(pid: str, node_name: str) -> dict[str, Any]:
     """Return a node's checkpointed fields as a plain dict (no state object)."""
-    node_dir = os.path.join(RUNS_DIR, pid, node_name)
-    fields: dict[str, Any] = {}
-    if not os.path.isdir(node_dir):
-        return fields
-    for csv_file in sorted(glob.glob(os.path.join(node_dir, "*.csv"))):
-        key = os.path.splitext(os.path.basename(csv_file))[0]
-        fields[key] = pd.read_csv(csv_file, index_col=0)
-    for db_file in sorted(glob.glob(os.path.join(node_dir, "*.sqlite"))):
-        key = os.path.splitext(os.path.basename(db_file))[0]
-        fields[key] = load_dataframe_checkpoint(db_file)
-    for m_file in sorted(glob.glob(os.path.join(node_dir, "*.msgpack"))):
-        key = os.path.splitext(os.path.basename(m_file))[0]
-        if key in ("_action", "_meta"):
-            continue
-        with open(m_file, "rb") as f:
-            fields[key] = msgpack.unpackb(f.read(), raw=False)
-    return fields
+    return _read_checkpoint_fields(os.path.join(RUNS_DIR, pid, node_name))
 
 
 def _short_repr(value: Any, limit: int = 80) -> str:
@@ -1955,6 +1965,15 @@ def _normalise_fields(fields: Any) -> tuple[str, ...]:
     return tuple(f.name if isinstance(f, FieldRef) else str(f) for f in fields)
 
 
+def _contract_decorator(kind: str, fields: tuple[Any, ...]) -> Callable[[Any], Any]:
+    names = _normalise_fields(fields if len(fields) != 1 else fields[0])
+
+    def wrap(target: Any) -> Any:
+        return _apply_contract(target, **{kind: names})
+
+    return wrap
+
+
 def requires(*fields: Any) -> Callable[[Any], Any]:
     """Decorator: fail fast if any named state field is missing/empty.
 
@@ -1962,22 +1981,12 @@ def requires(*fields: Any) -> Callable[[Any], Any]:
     ``@step(requires=[...])``. Accepts strings or FieldRefs
     (``State.findings``).
     """
-    names = _normalise_fields(fields if len(fields) != 1 else fields[0])
-
-    def wrap(target: Any) -> Any:
-        return _apply_contract(target, requires=names)
-
-    return wrap
+    return _contract_decorator("requires", fields)
 
 
 def ensures(*fields: Any) -> Callable[[Any], Any]:
     """Decorator: fail if any named state field is still empty after the step."""
-    names = _normalise_fields(fields if len(fields) != 1 else fields[0])
-
-    def wrap(target: Any) -> Any:
-        return _apply_contract(target, ensures=names)
-
-    return wrap
+    return _contract_decorator("ensures", fields)
 
 
 def _apply_contract(
