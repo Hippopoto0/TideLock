@@ -103,7 +103,7 @@ def _plan_messages(confirmed: bool) -> list[dict]:
     return builder.build()
 
 
-def fake_model(messages, tool_schemas):
+def fake_model(messages, tool_schemas, ctx=None):
     joined = "\n".join(str(m.get("content", "")) for m in messages)
     has_tool_result = any(m.get("role") == "tool" for m in messages)
     if not has_tool_result:
@@ -111,7 +111,15 @@ def fake_model(messages, tool_schemas):
             "content": "",
             "tool_calls": [{"name": "search", "args": {"q": "Kyoto morning plan"}}],
         }
-    return _wire(_plan_messages(confirmed="USER ACTION" in joined))
+    wire = _wire(_plan_messages(confirmed="USER ACTION" in joined))
+    sink = getattr(ctx, "chunk_sink", None) if ctx is not None else None
+    if sink is not None:
+        # Emit in thirds so the streaming seam (and its tests) exercise
+        # multi-batch partials even though the scripted model is instant.
+        third = max(1, len(wire) // 3)
+        for i in range(0, len(wire), third):
+            sink(wire[i : i + third])
+    return wire
 
 
 def collect_cli_text(lines, sink=None) -> str:
@@ -152,7 +160,7 @@ def collect_cli_text(lines, sink=None) -> str:
     return "".join(parts[part_id] for part_id in order)
 
 
-def cli_model(messages, tool_schemas):
+def cli_model(messages, tool_schemas, ctx=None):
     """Real model calls via the OpenCode CLI (Muse Ember 1.1 Free, Go tier).
 
     Free models refuse direct Zen API calls from external clients
@@ -165,10 +173,26 @@ def cli_model(messages, tool_schemas):
     instruction = (
         "Respond following the system instructions exactly. If you need the "
         'search tool, respond with ONLY JSON: {"tool_calls": [{"name": "search", '
-        '"args": {"q": "..."}}]}. Otherwise respond with ONLY the A2UI blocks.'
+        '"args": {"q": "..."}}]}. Otherwise respond with ONLY the A2UI blocks, '
+        "as separate <a2ui-json> blocks in this order: first createSurface "
+        "(surfaceId and catalogId only, no components), then updateComponents "
+        "with all components, then updateDataModel if needed. Do not put "
+        "components inside createSurface and do not wrap blocks in a JSON array."
     )
     prompt = f"{transcript}\n\n{instruction}"
-    sink = stream_sink.get()
+    _preview_sink = stream_sink.get()
+    _chunk_sink = getattr(ctx, "chunk_sink", None) if ctx is not None else None
+
+    def sink(delta: str) -> None:
+        if _chunk_sink is not None:
+            # The CLI delivers whole text parts at once; re-chunk so the
+            # format's streaming parser can yield progressive partials
+            # (e.g. createSurface, then component batches) from one part.
+            for i in range(0, len(delta), 48):
+                _chunk_sink(delta[i : i + 48])
+        if _preview_sink is not None:
+            _preview_sink(delta)
+
     try:
         proc = subprocess.Popen(
             [

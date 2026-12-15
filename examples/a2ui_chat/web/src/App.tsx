@@ -137,7 +137,20 @@ export default function App() {
         } catch {
           continue;
         }
-        if (data.kind === "progress") {
+        if (data.kind === "progress" && data.eventType === "StepOutputPartial") {
+          // Incremental A2UI messages: render the surface as it composes.
+          dropStreaming();
+          const value = data.event?.value;
+          const messages = Array.isArray(value) ? value : value ? [value] : [];
+          if (messages.length > 0) {
+            try {
+              processWireMessages(messages);
+            } catch {
+              /* partial batches may reference a surface still forming */
+            }
+          }
+          setStage("Composing UI…");
+        } else if (data.kind === "progress") {
           setStage(stageLabel(data.eventType, data.event));
         } else if (data.kind === "text") {
           if (streamingId === null) {

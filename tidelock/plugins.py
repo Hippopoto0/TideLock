@@ -71,6 +71,31 @@ class OutputFormat(Protocol):
 
     def parse(self, text: str, ctx: Any) -> Any: ...
 
+    def open_stream(self, _ctx: Any) -> Any:  # noqa: ARG002 - protocol default
+        """Open an incremental parser for one model call, or return None.
+
+        When a format returns a `StreamParser`, the runner feeds it each
+        text chunk the model emits (models stream chunks by accepting a
+        `ctx` argument and calling `ctx.chunk_sink(delta)`) and emits
+        every yielded value as a `StepOutputPartial` event. `feed`/
+        `finish` must be sync; the final `parse` of the complete text
+        remains authoritative.
+        """
+        return None
+
+
+@runtime_checkable
+class StreamParser(Protocol):
+    """Incremental parser over one in-progress model response."""
+
+    def feed(self, chunk: str) -> Any:
+        """Consume one text delta; yield/return partial values (maybe [])."""
+        ...
+
+    def finish(self) -> Any:
+        """Flush held-back partials at end of response (maybe [])."""
+        ...
+
 
 @runtime_checkable
 class AgentModel(Protocol):

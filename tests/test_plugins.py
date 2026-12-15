@@ -294,6 +294,47 @@ class TestOutputFormatAndRegistry(PluginTestCase):
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.state.brief, "QUIET ANSWER")
 
+    def test_streaming_format_emits_partial_events(self) -> None:
+        from tidelock import StepOutputPartial
+
+        class ChunkSession:
+            def feed(self, chunk):
+                return [chunk.upper()]
+
+            def finish(self):
+                return []
+
+        class ChunkFormat:
+            name = "chunk"
+
+            def prompt_snippet(self, ctx):
+                return ""
+
+            def parse(self, text, ctx):
+                return {"final": text}
+
+            def open_stream(self, ctx):
+                return ChunkSession()
+
+        class ChunkyModel:
+            def __call__(self, messages, schemas, ctx=None):
+                assert ctx is not None and ctx.chunk_sink is not None
+                ctx.chunk_sink("ab")
+                ctx.chunk_sink("cd")
+                return "abcd"
+
+        @agent(model=ChunkyModel(), into=State.brief, output_format=ChunkFormat())
+        def streamer(s: State):
+            """Stream."""
+            ...
+
+        recorder = RecordingPlugin()
+        result = Flow(streamer).use(recorder).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.state.brief, {"final": "abcd"})
+        partials = [e.value for e in recorder.events if isinstance(e, StepOutputPartial)]
+        self.assertEqual(partials, ["AB", "CD"])
+
     def test_capability_registry_resolve_and_conflict(self) -> None:
         from tidelock import CapabilityRegistry
         from tidelock.memory import Memory

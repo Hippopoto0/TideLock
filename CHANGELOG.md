@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Streaming output partials**: formats can implement
+  `open_stream(ctx)` returning a `StreamParser`; models accepting
+  `ctx` feed deltas via `ctx.chunk_sink` and partials emit as
+  `StepOutputPartial` events. `A2uiOutputFormat` streams validated
+  wire messages incrementally (SDK `open_stream()`), so A2UI surfaces
+  render component-by-component during generation.
 - **Stream mode for the A2UI demo**: `POST /api/chat/stream` (SSE)
   forwards TideLock lifecycle/tool events and live model text deltas
   (from `opencode run --format json` in the CLI-backed model) as they

@@ -232,6 +232,19 @@ JSON-mode, Pydantic structured output, and A2UI are all just formats:
 @agent(model=..., into=State.answer, output_format=MyJsonFormat())
 ```
 
+### Streaming partials
+
+A format may also implement `open_stream(ctx)` returning a
+`StreamParser` (`feed(chunk) -> partials`, `finish() -> partials`,
+both sync). While a model call is in flight the runner sets
+`ctx.chunk_sink`; models that accept a `ctx` argument call it with
+each text delta, the runner feeds the parser, and every yielded
+partial is emitted as a `StepOutputPartial` plugin event as it
+arrives. The final `parse()` of the complete text stays
+authoritative — partials are for live rendering (e.g. transports
+forwarding them over SSE). Tool-call rounds discard the session;
+only the final response finishes it.
+
 **A2UI specifically** ships in `tidelock.a2ui` (extra: `tidelock[a2ui]`):
 `A2uiOutputFormat(plugin)` adapts `A2uiPlugin`, and the plugin-owned
 `@a2ui_agent(model=..., into=State.ui_messages, plugin=my_plugin)`

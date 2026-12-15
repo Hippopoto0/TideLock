@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,21 @@ class ToolCalled:
     tool: str
 
 
+@dataclass(frozen=True, eq=False)
+class StepOutputPartial:
+    """An incremental parse of a step's in-progress model output.
+
+    Emitted while the model is still generating when the step's output
+    format supports streaming parses (see `StreamParser`); `value` is
+    one partial in the format's own terms (e.g. a batch of A2UI wire
+    messages). Transports can forward these to re-render live UI.
+    """
+
+    pid: str
+    node: str
+    value: Any
+
+
 @dataclass(frozen=True)
 class ToolResult:
     pid: str
@@ -72,4 +88,5 @@ Event = (
     | StepFailed
     | ToolCalled
     | ToolResult
+    | StepOutputPartial
 )

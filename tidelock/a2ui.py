@@ -218,6 +218,90 @@ class A2uiOutputFormat:
     def parse(self, text: str, ctx: Any) -> Any:
         return self.plugin.parse(text, self._capabilities(ctx))
 
+    def open_stream(self, ctx: Any) -> _A2uiStreamSession:
+        return _A2uiStreamSession(self.plugin, self._capabilities(ctx))
+
+
+class _A2uiStreamSession:
+    """Incremental A2UI parse over one streamed model response.
+
+    Wraps the SDK processor's `open_stream()`: each `feed` returns a
+    single-item list holding the batch of wire messages that became
+    ready (feed `[]` batches are dropped by the runner emitting them).
+    Partial/invalid prefixes yield nothing rather than raising — the
+    authoritative result still comes from `parse()` on the full text.
+    """
+
+    def __init__(self, plugin: A2uiPlugin, capabilities: dict[str, Any] | None) -> None:
+        self._plugin = plugin
+        self._capabilities = capabilities or plugin.capabilities()
+        self._buffer = ""
+        self._stream: Any = None
+        self._state: Any = None
+        self._broken = False
+        self._surface_ids: set[str] = set()
+
+    def _ensure_stream(self) -> None:
+        if self._stream is not None or self._broken:
+            return
+        match = re.search(r'"surfaceId"\s*:\s*"([^"]+)"', self._buffer)
+        if match is None:
+            return
+        surface_id = match.group(1)
+        creating = '"createSurface"' in self._buffer
+        caps = self._capabilities
+        if surface_id in self._plugin._states and not creating:
+            self._state = self._plugin._states[surface_id]
+            processor = self._plugin._generator.create_processor(caps, state=self._state)
+        else:
+            self._state = self._plugin._generator.create_processor(caps).create_state()
+            processor = self._plugin._generator.create_processor(caps, state=self._state)
+        self._stream = processor.open_stream(state=self._state)
+        self._surface_ids.add(surface_id)
+
+    def _to_messages(self, parts: Any) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+        for part in parts or []:
+            payload = getattr(part, "a2ui", None)
+            if payload is not None:
+                messages.extend(self._plugin._to_message_dicts(payload))
+        for message in messages:
+            for key in ("createSurface", "updateComponents", "updateDataModel", "deleteSurface"):
+                section = message.get(key) or {}
+                if isinstance(section, dict) and section.get("surfaceId"):
+                    self._surface_ids.add(str(section["surfaceId"]))
+        return messages
+
+    def feed(self, chunk: str) -> list[list[dict[str, Any]]]:
+        if self._broken or not chunk:
+            return []
+        self._buffer += chunk
+        self._ensure_stream()
+        if self._stream is None:
+            return []
+        pending, self._buffer = self._buffer, ""
+        try:
+            parts = self._stream.feed(pending)
+        except Exception as exc:
+            self._broken = True
+            messages = self._to_messages(getattr(exc, "partial_results", None))
+            return [messages] if messages else []
+        messages = self._to_messages(parts)
+        return [messages] if messages else []
+
+    def finish(self) -> list[list[dict[str, Any]]]:
+        if self._broken or self._stream is None:
+            return []
+        self._broken = True  # stream is single-use; close() ends it
+        try:
+            parts = self._stream.close()
+        except Exception as exc:
+            parts = getattr(exc, "partial_results", None)
+        messages = self._to_messages(parts)
+        for surface_id in self._surface_ids:
+            self._plugin._states[surface_id] = self._state
+        return [messages] if messages else []
+
 
 def a2ui_agent(
     *args: Any, plugin: A2uiPlugin | None = None, output_format: Any = None, **kwargs: Any

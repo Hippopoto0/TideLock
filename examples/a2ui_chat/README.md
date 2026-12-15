@@ -30,11 +30,14 @@ consumes it with a `ReadableStream` and renders three event kinds live —
 `progress` (TideLock lifecycle/tool events via a tap plugin), `text`
 (model token deltas forwarded from `opencode run --format json` when
 `TIDLOCK_DEMO_MODEL=opencode`), and `result` (the final validated A2UI
-messages + answer text). The chat UI shows stage labels (“Searching…”,
-“Composing UI…”) and a mono streaming preview while the model works;
-the surface itself appears once the full response validates. The
-scripted fake model also honours the stream endpoint (instant
-progress/result events), so the transport is testable offline.
+messages + answer text). `StepOutputPartial` progress events carry
+*incremental* A2UI wire messages (the format’s streaming parser over
+the SDK’s `open_stream()`), and the client applies them to the live
+surface as they arrive — the card builds up component by component
+while the model is still generating, then the authoritative `result`
+lands. The scripted fake model also honours the stream endpoint
+(its wire text is emitted in chunks), so the transport is testable
+offline.
 
 ## How it fits together
 

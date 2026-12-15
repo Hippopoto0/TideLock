@@ -117,6 +117,47 @@ class TestA2uiPlugin(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_A2UI, "a2ui-agent-sdk not installed")
+class TestA2uiStreaming(unittest.TestCase):
+    def test_stream_session_yields_incremental_messages(self) -> None:
+        from tidelock.a2ui import A2uiOutputFormat, A2uiPlugin
+
+        plugin = A2uiPlugin()
+        fmt = A2uiOutputFormat(plugin)
+        session = fmt.open_stream(None)
+        wire = [
+            {
+                "version": "1.0",
+                "createSurface": {"surfaceId": "stream1", "catalogId": plugin.catalog_ids[0]},
+            },
+            {
+                "version": "1.0",
+                "updateComponents": {
+                    "surfaceId": "stream1",
+                    "components": [
+                        {"id": "root", "component": "Column", "children": ["t"]},
+                        {"id": "t", "component": "Text", "text": "Hello"},
+                    ],
+                },
+            },
+        ]
+        text = "\n".join(f"<a2ui-json>\n{json.dumps(m)}\n</a2ui-json>" for m in wire)
+        batches: list = []
+        for i in range(0, len(text), 25):
+            batches.extend(session.feed(text[i : i + 25]))
+        batches.extend(session.finish())
+        flat = [m for batch in batches for m in batch]
+        self.assertTrue(any("createSurface" in m for m in flat))
+        self.assertTrue(any("updateComponents" in m for m in flat))
+        # createSurface arrives before the full text has been fed.
+        first = next(b for b in batches if b)
+        self.assertIn("createSurface", first[0])
+        # finish() registered carried state: update-only parse now works.
+        update_only = json.dumps(wire[1])
+        parsed = plugin.parse(f"<a2ui-json>\n{update_only}\n</a2ui-json>")
+        self.assertEqual(parsed[0]["updateComponents"]["surfaceId"], "stream1")
+
+
+@unittest.skipUnless(HAS_A2UI, "a2ui-agent-sdk not installed")
 class TestChatStream(unittest.TestCase):
     def test_collect_cli_text_deltas(self) -> None:
         import sys
@@ -172,6 +213,7 @@ class TestChatStream(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=60) as resp:
                 body = resp.read().decode()
             self.assertIn("event: progress", body)
+            self.assertIn("StepOutputPartial", body)
             self.assertIn("event: result", body)
             self.assertIn('"status": "completed"', body)
         finally:

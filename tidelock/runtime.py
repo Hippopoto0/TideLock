@@ -33,6 +33,9 @@ class ExecutionContext:
     state: Any = None  # final shared state, set by Flow._execute
     plugins: dict[str, Any] = field(default_factory=dict)
     capabilities: CapabilityRegistry | None = None
+    # Set by the @agent runner while a streamed model call is in flight;
+    # models accepting `ctx` may call it with each text delta.
+    chunk_sink: Any = None
 
     def resolve(self, kind: Any, name: str) -> Any:
         """Resolve a registered capability by (kind, name) — see CapabilityRegistry."""

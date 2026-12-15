@@ -10,6 +10,7 @@ import time
 import types
 import warnings
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ import typer
 from pydantic import BaseModel
 
 from tidelock.errors import AgentError, ContractError, TideLockError
-from tidelock.events import ToolCalled, ToolResult
+from tidelock.events import StepOutputPartial, ToolCalled, ToolResult
 from tidelock.graph import Node, RetryPolicy
 from tidelock.memory import MemoryRecord, recall_journaled, remember_journaled
 from tidelock.registry import register_flow_generator
@@ -444,10 +445,59 @@ def agent(
             successful_tools: set[str] = set()
             final_text = ""
             for _round in range(max_steps):
-                response = model(messages, schemas)
-                if inspect.isawaitable(response):
-                    response = await response
+                # Streaming seam: formats may open an incremental parser;
+                # models that accept `ctx` receive text deltas via
+                # ctx.chunk_sink and partials surface as events.
+                stream_session = None
+                if ctx is not None and output_format is not None:
+                    _open_stream = getattr(output_format, "open_stream", None)
+                    if callable(_open_stream):
+                        try:
+                            stream_session = _open_stream(ctx)
+                        except Exception:
+                            stream_session = None
+                        if inspect.isawaitable(stream_session):
+                            stream_session = await stream_session
+
+                def _emit_partials(values: Any) -> None:
+                    if ctx is None:
+                        return
+                    for value in values or []:
+                        ctx.emit(StepOutputPartial(ctx.pid, func.__name__, value))
+
+                def _on_chunk(delta: str, _session: Any = stream_session) -> None:
+                    if _session is None:
+                        return
+                    with suppress(Exception):
+                        _emit_partials(_session.feed(delta))
+
+                def _finish_stream(_session: Any = stream_session) -> None:
+                    if _session is None:
+                        return
+                    with suppress(Exception):
+                        _emit_partials(_session.finish())
+
+                _previous_sink = ctx.chunk_sink if ctx is not None else None
+                if ctx is not None and stream_session is not None:
+                    ctx.chunk_sink = _on_chunk
+                try:
+                    try:
+                        _model_params = inspect.signature(model).parameters
+                    except (TypeError, ValueError):
+                        _model_params = {}
+                    if ctx is not None and "ctx" in _model_params:
+                        response = model(messages, schemas, ctx=ctx)
+                    elif "on_chunk" in _model_params:
+                        response = model(messages, schemas, on_chunk=_on_chunk)
+                    else:
+                        response = model(messages, schemas)
+                    if inspect.isawaitable(response):
+                        response = await response
+                finally:
+                    if ctx is not None:
+                        ctx.chunk_sink = _previous_sink
                 if isinstance(response, str):
+                    _finish_stream()
                     final_text = response
                     break
                 if not isinstance(response, dict):
@@ -460,6 +510,7 @@ def agent(
                     record_cost(float(usage["cost_usd"]))
                 tool_calls = response.get("tool_calls") or []
                 if not tool_calls:
+                    _finish_stream()
                     final_text = str(response.get("content") or "")
                     break
                 messages.append(
