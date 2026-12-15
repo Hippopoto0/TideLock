@@ -1,6 +1,6 @@
 """TideLock pipeline behind the A2UI chat demo.
 
-Flow: ingest -> research (@agent, a2ui=True) -> polish.
+Flow: ingest -> research (@a2ui_agent) -> polish.
 The agent's `into` field receives *validated A2UI wire messages*
 (list[dict]) instead of text; the demo server ships them to the React
 renderer. The fake model is scripted (offline, no API key): it calls a
@@ -19,7 +19,7 @@ from tidelock import (
     A2uiPlugin,
     Flow,
     PipelineState,
-    agent,
+    a2ui_agent,
     button_component,
     card,
     column,
@@ -113,11 +113,11 @@ def ingest(s: State):
         s.prompt_text = "Plan a morning in Kyoto"
 
 
-@agent(
+@a2ui_agent(
     model=fake_model,
+    plugin=_plugin,
     tools=[search],
     into=State.ui_messages,
-    a2ui=True,
     requires=[State.prompt_text],
     max_steps=4,
 )

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from tidelock.errors import TideLockError
 
 if TYPE_CHECKING:
+    from tidelock.capabilities import CapabilityRegistry
     from tidelock.events import Event
     from tidelock.store import Store
 
@@ -31,6 +32,15 @@ class ExecutionContext:
     cost_usd: float = 0.0
     state: Any = None  # final shared state, set by Flow._execute
     plugins: dict[str, Any] = field(default_factory=dict)
+    capabilities: CapabilityRegistry | None = None
+
+    def resolve(self, kind: Any, name: str) -> Any:
+        """Resolve a registered capability by (kind, name) — see CapabilityRegistry."""
+        if self.capabilities is None:
+            raise TideLockError(
+                f"no capability registry on this execution (looking for {kind}:{name})"
+            )
+        return self.capabilities.resolve(kind, name)
 
     def plugin(self, name: str) -> Any:
         """Return the plugin registered as *name* (KeyError-equivalent TideLockError)."""
@@ -41,7 +51,9 @@ class ExecutionContext:
             raise TideLockError(f"no plugin registered as '{name}'; registered: {known}") from None
 
     def memory(self, name: str = "memory") -> Any:
-        """Return a registered memory plugin by name (default: "memory")."""
+        """Return a registered memory backend by name (default: "memory")."""
+        if self.capabilities is not None and self.capabilities.has("Memory", name):
+            return self.capabilities.resolve("Memory", name)
         return self.plugin(name)
 
     def record_cost(self, amount_usd: float) -> None:

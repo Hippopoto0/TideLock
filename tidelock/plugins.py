@@ -56,6 +56,23 @@ class MemoryRecord:
 
 
 @runtime_checkable
+class OutputFormat(Protocol):
+    """How an @agent step turns raw model text into its stored value.
+
+    Core knows this generic slot only; concrete formats (A2UI, JSON
+    mode, Pydantic structured output) live in plugins. `prompt_snippet`
+    may return "" and `parse` may return the text unchanged (identity).
+    Both may be sync or async implementations at runtime.
+    """
+
+    name: str
+
+    def prompt_snippet(self, ctx: Any) -> str: ...
+
+    def parse(self, text: str, ctx: Any) -> Any: ...
+
+
+@runtime_checkable
 class AgentModel(Protocol):
     """The model interface `@agent` drives.
 
@@ -74,10 +91,15 @@ class Plugin:
 
     Hooks are optional no-ops here; override what you need. `api_version`
     is checked by `Flow.use` — bump when hook signatures break.
+    Override `install(registry)` to contribute capabilities (memory
+    backends, output formats, tools, …) to a Flow's CapabilityRegistry.
     """
 
     name: str = "plugin"
     api_version: int = 1
+
+    def install(self, _registry: Any) -> None:
+        return None
 
     def on_run_start(self, _ctx: Any, _state: Any) -> None:
         return None

@@ -15,13 +15,16 @@ from typing import Any
 
 from tidelock.a2ui import (
     A2uiBuilder,
+    A2uiOutputFormat,
     A2uiPlugin,
+    a2ui_agent,
     button_component,
     card,
     column,
     path_text_component,
     text_component,
 )
+from tidelock.capabilities import CapabilityRegistry
 from tidelock.display import _short_repr
 from tidelock.display import diff_runs as _diff_runs_impl
 from tidelock.display import show_run as _show_run_impl
@@ -53,7 +56,14 @@ from tidelock.graph import (
     split,
 )
 from tidelock.memory import InMemoryMemory, Memory, SqliteMemory
-from tidelock.plugins import AgentModel, MemoryRecord, Plugin, available_plugins, discover_plugins
+from tidelock.plugins import (
+    AgentModel,
+    MemoryRecord,
+    OutputFormat,
+    Plugin,
+    available_plugins,
+    discover_plugins,
+)
 from tidelock.registry import _flow_generator as _registry_generator
 from tidelock.registry import _flow_instance as _registry_instance
 from tidelock.runtime import ExecutionContext, _parse_budget, current_cost, record_cost
@@ -329,4 +339,8 @@ __all__ = [
     "column",
     "path_text_component",
     "text_component",
+    "A2uiOutputFormat",
+    "CapabilityRegistry",
+    "OutputFormat",
+    "a2ui_agent",
 ]

@@ -66,6 +66,9 @@ class InMemoryMemory:
     async def remember(self, _ctx: Any, records: list[MemoryRecord]) -> None:
         self.records.extend(records)
 
+    def install(self, registry: Any) -> None:
+        registry.register(Memory, self.name, self)
+
 
 class SqliteMemory:
     """SQLite-backed memory with keyword (LIKE-term) ranking. Zero deps.
@@ -129,6 +132,9 @@ class SqliteMemory:
             con.commit()
         finally:
             con.close()
+
+    def install(self, registry: Any) -> None:
+        registry.register(Memory, self.name, self)
 
 
 def _journal_key(kind: str, node_name: str, payload: str) -> str:

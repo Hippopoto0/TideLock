@@ -2,13 +2,16 @@
 
 from tidelock.a2ui import (
     A2uiBuilder,
+    A2uiOutputFormat,
     A2uiPlugin,
+    a2ui_agent,
     button_component,
     card,
     column,
     path_text_component,
     text_component,
 )
+from tidelock.capabilities import CapabilityRegistry
 from tidelock.cli import cli, start_flow
 from tidelock.display import diff_runs, show_run
 from tidelock.editing import edit_checkpoint_state
@@ -37,7 +40,14 @@ from tidelock.graph import (
     split,
 )
 from tidelock.memory import InMemoryMemory, Memory, SqliteMemory
-from tidelock.plugins import AgentModel, MemoryRecord, Plugin, available_plugins, discover_plugins
+from tidelock.plugins import (
+    AgentModel,
+    MemoryRecord,
+    OutputFormat,
+    Plugin,
+    available_plugins,
+    discover_plugins,
+)
 from tidelock.runtime import ExecutionContext, current_cost, record_cost
 from tidelock.state import FieldRef, PipelineState
 from tidelock.steps import (
@@ -130,4 +140,8 @@ __all__ = [
     "column",
     "path_text_component",
     "text_component",
+    "A2uiOutputFormat",
+    "CapabilityRegistry",
+    "OutputFormat",
+    "a2ui_agent",
 ]

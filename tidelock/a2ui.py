@@ -189,3 +189,47 @@ class A2uiPlugin(Plugin):
 
     def prompt_snippet(self, capabilities: dict[str, Any] | None = None) -> str:
         return str(self.processor_for(capabilities).prompt_snippet)
+
+    def install(self, registry: Any) -> None:
+        from tidelock.plugins import OutputFormat
+
+        registry.register(OutputFormat, "a2ui", A2uiOutputFormat(self))
+
+
+class A2uiOutputFormat:
+    """`OutputFormat` adapter over an `A2uiPlugin` (the generic core slot).
+
+    Capabilities are read from `state.a2ui_capabilities` when present.
+    """
+
+    name = "a2ui"
+
+    def __init__(self, plugin: A2uiPlugin | None = None) -> None:
+        self.plugin = plugin or A2uiPlugin()
+
+    def _capabilities(self, ctx: Any) -> dict[str, Any] | None:
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        caps = getattr(state, "a2ui_capabilities", None) if state is not None else None
+        return caps if isinstance(caps, dict) else None
+
+    def prompt_snippet(self, ctx: Any) -> str:
+        return self.plugin.prompt_snippet(self._capabilities(ctx))
+
+    def parse(self, text: str, ctx: Any) -> Any:
+        return self.plugin.parse(text, self._capabilities(ctx))
+
+
+def a2ui_agent(
+    *args: Any, plugin: A2uiPlugin | None = None, output_format: Any = None, **kwargs: Any
+):
+    """Decorator: `@agent` whose output is parsed as A2UI wire messages.
+
+    Plugin-owned convenience over the generic `output_format=` slot:
+
+        @a2ui_agent(model=..., into=State.ui_messages, plugin=my_plugin)
+        def research(s: State): ...
+    """
+    from tidelock.steps import agent
+
+    fmt = output_format or A2uiOutputFormat(plugin)
+    return agent(*args, output_format=fmt, **kwargs)

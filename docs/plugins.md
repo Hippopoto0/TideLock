@@ -200,6 +200,46 @@ directory for hermetic suites. Plugin tests should cover: registration
 validation, hook ordering, journal replay across resume, and fork
 semantics for any state your plugin persists.
 
+## Capability registry
+
+Plugins contribute *capabilities* — implementations of named kinds —
+via `install(registry)`, called by `Flow.use(...)`:
+
+```python
+class MyMemory:
+    name = "notes"
+
+    def install(self, registry):
+        registry.register(Memory, self.name, self)  # kind = the Protocol class
+```
+
+Kinds in use: `Memory`, `OutputFormat`, `Tool`, `Plugin`. Core resolves
+by `(kind, name)` through `ctx.resolve(kind, name)` / `ctx.memory(name)`
+and never learns vendor names. Duplicate registrations fail fast unless
+a plugin passes `override=True` deliberately. `registry.snapshot()`
+returns `{kind: [names]}` and is suitable for run metadata, so a
+checkpoint records which implementations produced it.
+
+## Output formats (`@agent`)
+
+`@agent` has one generic extension slot, `output_format=`, for turning
+raw model text into the stored `into` value. It is the `OutputFormat`
+protocol (`prompt_snippet(ctx)` appended to the system prompt;
+`parse(text, ctx)` transforming the final text; both may be async).
+JSON-mode, Pydantic structured output, and A2UI are all just formats:
+
+```python
+@agent(model=..., into=State.answer, output_format=MyJsonFormat())
+```
+
+**A2UI specifically** ships in `tidelock.a2ui` (extra: `tidelock[a2ui]`):
+`A2uiOutputFormat(plugin)` adapts `A2uiPlugin`, and the plugin-owned
+`@a2ui_agent(model=..., into=State.ui_messages, plugin=my_plugin)`
+decorator is the canonical spelling. The legacy `@agent(a2ui=True)`
+argument is deprecated (warns, then behaves identically via a registry
+lookup) and will be removed in a future release — the framework core
+deliberately does not know the name “a2ui”.
+
 ## Versioning
 
 - `api_version = 1` is the current plugin API. `Flow.use` rejects other

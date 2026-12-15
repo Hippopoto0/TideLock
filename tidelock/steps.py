@@ -8,6 +8,7 @@ import random
 import sys
 import time
 import types
+import warnings
 from collections.abc import Callable
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
@@ -275,6 +276,35 @@ def has_successful_tool_call(name: str) -> Callable[..., bool]:
     return lambda _messages, _rounds, successful: name in successful
 
 
+class _LegacyA2uiFormat:
+    """Adapter mapping the deprecated `a2ui=` argument onto OutputFormat."""
+
+    name = "a2ui"
+
+    def __init__(self, source: Any) -> None:
+        self._source = source
+
+    def _plugin(self, ctx: Any) -> Any:
+        if self._source is True:
+            if ctx is None:
+                raise AgentError(
+                    "a2ui=True needs a Flow-registered A2uiPlugin (ctx.plugin('a2ui'))"
+                )
+            return ctx.plugin("a2ui")
+        return self._source
+
+    def _caps(self, ctx: Any) -> Any:
+        state = getattr(ctx, "state", None) if ctx is not None else None
+        caps = getattr(state, "a2ui_capabilities", None) if state is not None else None
+        return caps if isinstance(caps, dict) else None
+
+    def prompt_snippet(self, ctx: Any) -> str:
+        return str(self._plugin(ctx).prompt_snippet(self._caps(ctx)))
+
+    def parse(self, text: str, ctx: Any) -> Any:
+        return self._plugin(ctx).parse(text, self._caps(ctx))
+
+
 def agent(
     *,
     model: Callable[..., Any],
@@ -287,6 +317,7 @@ def agent(
     memory: Any = None,
     stop_when: Any = None,
     a2ui: Any = False,
+    output_format: Any = None,
 ) -> Callable[[Callable[..., Any]], Node]:
     """Declare a contained agent-loop step. The decorated body is never called.
 
@@ -306,6 +337,15 @@ def agent(
     from name/docstring/signature. The loop is capped at *max_steps*
     tool rounds and raises AgentError past the cap.
     """
+    if a2ui:
+        warnings.warn(
+            "the a2ui= argument is deprecated; use output_format= (tidelock.a2ui.A2uiOutputFormat) "
+            "or the @a2ui_agent decorator from tidelock.a2ui",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if output_format is None:
+            output_format = _LegacyA2uiFormat(a2ui)
     # Flatten ToolPacks; entries are typed Tools or plain callables.
     tool_list: list[Any] = []
     for entry in tools or ():
@@ -394,19 +434,13 @@ def agent(
                     messages.append(
                         {"role": "system", "content": f"Relevant memory:\n{context_text}"}
                     )
-            a2ui_plugin: Any = None
-            a2ui_capabilities: Any = None
-            if a2ui:
-                if ctx is None:
-                    raise AgentError(
-                        f"agent '{func.__name__}' a2ui=True needs a Flow-registered A2uiPlugin"
-                    )
-                a2ui_plugin = ctx.plugin("a2ui") if a2ui is True else a2ui
-                a2ui_capabilities = getattr(shared, "a2ui_capabilities", None)
-                system_prompt = (
-                    system_prompt + "\n\n" + a2ui_plugin.prompt_snippet(a2ui_capabilities)
-                )
-                messages[0] = {"role": "system", "content": system_prompt}
+            if output_format is not None:
+                snippet = output_format.prompt_snippet(ctx)
+                if inspect.isawaitable(snippet):
+                    snippet = await snippet
+                if snippet:
+                    system_prompt = system_prompt + "\n\n" + str(snippet)
+                    messages[0] = {"role": "system", "content": system_prompt}
             successful_tools: set[str] = set()
             final_text = ""
             for _round in range(max_steps):
@@ -506,7 +540,7 @@ def agent(
                 raise AgentError(
                     f"agent '{func.__name__}' exceeded max_steps={max_steps} tool rounds"
                 )
-            if memory_obj is not None and ctx is not None and final_text and not a2ui_plugin:
+            if memory_obj is not None and ctx is not None and final_text and output_format is None:
                 await remember_journaled(
                     ctx,
                     memory_obj,
@@ -524,12 +558,15 @@ def agent(
                     f"agent '{func.__name__}' needs into=<field> (or an 'agent_output' "
                     "state field) to store its result"
                 )
-            if a2ui_plugin is not None:
+            if output_format is not None:
                 try:
-                    output_value: Any = a2ui_plugin.parse(final_text, a2ui_capabilities)
+                    output_value: Any = output_format.parse(final_text, ctx)
+                    if inspect.isawaitable(output_value):
+                        output_value = await output_value
                 except Exception as exc:
                     raise AgentError(
-                        f"agent '{func.__name__}' produced invalid A2UI output: {exc}"
+                        f"agent '{func.__name__}' produced invalid output via "
+                        f"output_format {type(output_format).__name__}: {exc}"
                     ) from exc
             else:
                 output_value = final_text
@@ -548,7 +585,9 @@ def agent(
                 "tools": tool_list,
                 "max_steps": max_steps,
                 "into": into_name,
-                "a2ui": bool(a2ui),
+                "output_format": getattr(
+                    output_format, "name", type(output_format).__name__ if output_format else None
+                ),
             },
         )
 

@@ -270,5 +270,56 @@ class TestDiscovery(PluginTestCase):
         self.assertEqual([p.name for p in found], ["discovered"])
 
 
+class TestOutputFormatAndRegistry(PluginTestCase):
+    def test_generic_output_format_transforms_agent_output(self) -> None:
+        class UpperFormat:
+            name = "upper"
+
+            def prompt_snippet(self, ctx):
+                return "Respond concisely."
+
+            def parse(self, text, ctx):
+                return text.upper()
+
+        @agent(
+            model=lambda messages, schemas: "quiet answer",
+            into=State.brief,
+            output_format=UpperFormat(),
+        )
+        def shouter(s: State):
+            """Answer about {s.topic}."""
+            ...
+
+        result = Flow(shouter).run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.state.brief, "QUIET ANSWER")
+
+    def test_capability_registry_resolve_and_conflict(self) -> None:
+        from tidelock import CapabilityRegistry
+        from tidelock.memory import Memory
+
+        registry = CapabilityRegistry()
+        memory = InMemoryMemory(name="notes")
+        registry.register(Memory, "notes", memory)
+        self.assertIs(registry.resolve(Memory, "notes"), memory)
+        self.assertEqual(registry.snapshot(), {"Memory": ["notes"]})
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            registry.register(Memory, "notes", InMemoryMemory(name="notes"))
+
+    def test_step_resolves_memory_capability_via_ctx(self) -> None:
+        seen: dict[str, Any] = {}
+
+        @step(writes=[State.out])
+        async def reader(s: State, ctx):
+            memory = ctx.memory("notes")
+            seen["type"] = type(memory).__name__
+            s.out = "read"
+
+        flow = Flow(reader).use(InMemoryMemory(name="notes"))
+        result = flow.run()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(seen["type"], "InMemoryMemory")
+
+
 if __name__ == "__main__":
     unittest.main()

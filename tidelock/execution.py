@@ -18,6 +18,7 @@ import questionary
 import typer
 from pydantic import BaseModel
 
+from tidelock.capabilities import CapabilityRegistry
 from tidelock.display import diff_runs, show_run
 from tidelock.editing import edit_checkpoint_state
 from tidelock.errors import BudgetExceeded, StepFailure, TideLockError
@@ -135,6 +136,7 @@ class Flow:
         self._transitions: dict[Node, dict[str, Node]] = {}
         self._splits: dict[Node, list[Node]] = {}
         self.plugins: dict[str, Any] = {}
+        self.capabilities = CapabilityRegistry()
         for plugin in plugins or ():
             self.use(plugin)
         self._custom_hooks = on_node_start is not None or on_node_skip is not None
@@ -313,6 +315,9 @@ class Flow:
         if name in self.plugins:
             raise ValueError(f"duplicate plugin name '{name}'")
         self.plugins[name] = plugin
+        install = getattr(plugin, "install", None)
+        if install is not None:
+            install(self.capabilities)
         return self
 
     def _default_on_start(self, name: str) -> None:
@@ -440,6 +445,7 @@ class Flow:
             pretty=self.pretty,
             cost_usd=_starting_cost,
             plugins=self.plugins,
+            capabilities=self.capabilities,
         )
         token = _current_ctx.set(ctx)
         failure: StepFailure | None = None

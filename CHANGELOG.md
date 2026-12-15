@@ -7,7 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- **A2UI plugin** (`tidelock[a2ui]` extra): `@agent(..., a2ui=True)`
+- **Generic `output_format=` for `@agent`** plus a capability registry
+  (`tidelock.capabilities.CapabilityRegistry`): plugins `install()`
+  themselves as kind+name providers (memory, output formats, tools),
+  resolved via `ctx.resolve(kind, name)`. The A2UI plugin ships
+  `A2uiOutputFormat` and the `@a2ui_agent` decorator; `@agent(a2ui=...)`
+  is deprecated in favour of them (core no longer names A2UI).
+  Start-node `requires` are entry contracts and are exempt from
+  construction-time wiring validation.
+- **A2UI plugin** (`tidelock[a2ui]` extra): `@a2ui_agent(...)` / `@agent(..., output_format=A2uiOutputFormat(...))`
   appends the negotiated catalog prompt snippet and parses model output
   into catalog-validated wire messages stored in the step's `into`
   field; `A2uiBuilder` + component helpers for deterministic messages.

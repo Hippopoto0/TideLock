@@ -113,7 +113,7 @@ class TestA2uiPlugin(unittest.TestCase):
 
         result = Flow(render, plugins=[self.plugin]).run(prompt_text="x")
         self.assertEqual(result.status, "failed")
-        self.assertIn("invalid A2UI", str(result.error))
+        self.assertIn("invalid output via output_format", str(result.error))
 
 
 if __name__ == "__main__":

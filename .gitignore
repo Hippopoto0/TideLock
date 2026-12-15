@@ -9,3 +9,4 @@ examples/logs/
 dist/
 node_modules/
 *.tsbuildinfo
+.env
